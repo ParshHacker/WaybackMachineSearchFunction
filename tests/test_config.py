@@ -520,3 +520,41 @@ def test_bad_env_values_raise_value_error(name: str, value: str) -> None:
 def test_unrelated_env_vars_are_ignored() -> None:
     c = load_config(env={"PASTSEARCH_NOT_A_FIELD": "1", "OTHER": "x", "HOME": "/nowhere"})
     assert c == Config()
+
+
+# ------------------------------------------------ the Archive's limits are ceilings
+
+
+@pytest.mark.parametrize(
+    "env, field",
+    [
+        ({"PASTSEARCH_CDX_PER_MINUTE": "600"}, "cdx_per_minute"),
+        ({"PASTSEARCH_CDX_PER_MINUTE": "240"}, "cdx_per_minute"),  # a typo for 24
+        ({"PASTSEARCH_TOOL_FETCH_PER_SECOND": "50"}, "tool_fetch_per_second"),
+        ({"PASTSEARCH_WORKER_FETCH_PER_SECOND": "1.5"}, "worker_fetch_per_second"),
+        ({"PASTSEARCH_PER_ANSWER_CAP": "500"}, "per_answer_cap"),
+        ({"PASTSEARCH_PER_ANSWER_CAP": "7"}, "per_answer_cap"),
+    ],
+)
+def test_rates_above_the_archives_limits_are_refused(env: dict[str, str], field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        load_config(env=env)
+
+
+def test_rates_at_or_below_the_archives_limits_are_accepted() -> None:
+    at = load_config(
+        env={
+            "PASTSEARCH_CDX_PER_MINUTE": "24",
+            "PASTSEARCH_TOOL_FETCH_PER_SECOND": "2",
+            "PASTSEARCH_WORKER_FETCH_PER_SECOND": "1",
+            "PASTSEARCH_PER_ANSWER_CAP": "6",
+        }
+    )
+    assert (at.cdx_per_minute, at.tool_fetch_per_second, at.per_answer_cap) == (24.0, 2.0, 6)
+    slower = Config(cdx_per_minute=6.0, tool_fetch_per_second=0.5, worker_fetch_per_second=0.25)
+    assert slower.cdx_per_minute == 6.0
+
+
+def test_the_worker_may_not_outpace_the_tools() -> None:
+    with pytest.raises(ValueError, match="worker_fetch_per_second must not exceed"):
+        Config(tool_fetch_per_second=0.5, worker_fetch_per_second=1.0)

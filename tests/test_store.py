@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import importlib.util
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -15,12 +16,13 @@ from warcio.archiveiterator import ArchiveIterator
 
 from pastsearch.config import Config
 from pastsearch.models import Page
-from pastsearch.store import QUEUE_STATES, Store, fts_query
+from pastsearch.store import ARCHIVE_SOURCES, QUEUE_STATES, Store, fts_query
 from pastsearch.util import sha1_b32
 from tests.helpers import DAY, FakeClock
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TINY_WARC = FIXTURES / "tiny.warc.gz"
+DEFAULT_CAPTURE = "2009-06-15T00:00:00Z"
 
 
 def html(title: str, body: str) -> bytes:
@@ -39,6 +41,10 @@ def add(
     source: str = "wayback",
     **kw: object,
 ) -> tuple[int, bool]:
+    if raw is not None and capture_ts is None and source in ARCHIVE_SOURCES:
+        # An archive capture always has a capture time (add_page refuses one
+        # without); tests that do not care about it get a fixed one.
+        capture_ts = DEFAULT_CAPTURE
     page = Page(
         url=url, host="", title=title, source=source, capture_ts=capture_ts, dateline=dateline
     )
@@ -74,10 +80,14 @@ def test_schema_creation_is_idempotent(cfg: Config, clock: FakeClock) -> None:
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')"
             )
         }
-        for table in ("pages", "pages_fts", "links", "cdx_cache", "queue", "budget", "meta"):
+        tables = (
+            "pages", "pages_fts", "links", "cdx_cache", "queue", "budget", "meta", "captures",
+            "host_fetches",
+        )  # fmt: skip
+        for table in tables:
             assert table in names
         assert {"pages_fts_ai", "pages_fts_ad", "pages_fts_au"} <= names
-        assert second.meta_get("schema_version") == 1
+        assert second.meta_get("schema_version") == 2
         mode = second._conn.execute("PRAGMA journal_mode").fetchone()[0]  # noqa: SLF001
         assert mode.lower() == "wal"
     finally:
@@ -202,7 +212,7 @@ def test_text_only_page_has_no_warc_record(store: Store, cfg: Config) -> None:
     assert created
     row = store._conn.execute("SELECT * FROM pages WHERE id = ?", (page_id,)).fetchone()  # noqa: SLF001
     assert row["warc_path"] is None and row["warc_offset"] is None
-    assert row["digest"] == sha1_b32(b"just text")
+    assert row["digest"] is None  # no payload, so no payload digest
     assert row["capture_ts"] == "2009-01-02T00:00:00Z"
     assert list(cfg.warc_root.rglob("*.warc.gz")) == []
 
@@ -238,8 +248,12 @@ def test_duplicate_digest_returns_existing_id_and_writes_nothing(store: Store, c
     assert (second_id, created_again) == (first_id, False)
     assert day_file.stat().st_size == size  # no second WARC record
     assert store.stats()["pages"] == 1
-    assert store.links_for(first_id) == []  # nothing from the second call was written
+    assert store.links_for(first_id) == []  # no page row or links from the second call
     assert store.has_digest(sha1_b32(raw))
+    # Only the sighting is kept: the same bytes were also at the mirror.
+    mirror = store.find_capture("http://mirror.example.net/copy")
+    assert mirror is not None and mirror.url == "http://mirror.example.net/copy"
+    assert mirror.digest == sha1_b32(raw)
 
 
 def test_two_records_in_one_day_file_are_both_readable(store: Store, cfg: Config) -> None:
@@ -583,9 +597,10 @@ def test_budget_is_per_utc_day_and_never_negative(cfg: Config, clock: FakeClock)
 
 
 def test_host_fetches_today(store: Store, clock: FakeClock) -> None:
-    add(store, "http://www.blog.example.com/1", "one", raw=b"1")
-    add(store, "http://blog.example.com/2", "two", raw=b"2")
-    add(store, "http://other.example.com/", "three", raw=b"3")
+    store.record_fetch("http://www.blog.example.com/1")
+    store.record_fetch("http://blog.example.com/2")
+    store.record_fetch("other.example.com")
+    store.record_fetch("", 5)  # no host: nothing to count
     assert store.host_fetches_today("blog.example.com") == 2
     assert store.host_fetches_today("https://www.blog.example.com/any") == 2
     assert store.host_fetches_today("other.example.com") == 1
@@ -593,8 +608,10 @@ def test_host_fetches_today(store: Store, clock: FakeClock) -> None:
     assert store.host_fetches_today("") == 0
     clock.advance(DAY)
     assert store.host_fetches_today("blog.example.com") == 0
-    add(store, "http://blog.example.com/3", "four", raw=b"4")
-    assert store.host_fetches_today("blog.example.com") == 1
+    store.record_fetch("http://blog.example.com/3", 3)
+    assert store.host_fetches_today("blog.example.com") == 3
+    with pytest.raises(ValueError):
+        store.record_fetch("blog.example.com", -1)
 
 
 # ------------------------------------------------------- links, seeds, meta
@@ -708,6 +725,7 @@ def test_replay_url_points_at_pywb_when_configured(tmp_path: Path, clock: FakeCl
 def test_concurrent_adds_from_many_threads(store: Store, cfg: Config) -> None:
     threads_n, per_thread = 8, 12
     results: list[tuple[int, bool]] = []
+    shared_results: list[tuple[int, bool]] = []
     errors: list[BaseException] = []
     results_lock = threading.Lock()
     start = threading.Barrier(threads_n)
@@ -726,6 +744,7 @@ def test_concurrent_adds_from_many_threads(store: Store, cfg: Config) -> None:
                 with results_lock:
                     results.append(result)
                     results.append(shared)
+                    shared_results.append(shared)
                 store.enqueue(f"http://q.example.com/{n}/{i}", reason="outlink", score=0.5, depth=1)
                 store.budget_spend(fetches=1)
         except BaseException as exc:  # pragma: no cover - reported below
@@ -742,8 +761,11 @@ def test_concurrent_adds_from_many_threads(store: Store, cfg: Config) -> None:
     created_ids = [page_id for page_id, created in results if created]
     assert len(created_ids) == total + 1  # every unique page once, the shared one once
     assert len(set(created_ids)) == len(created_ids)
-    shared_ids = {page_id for page_id, _ in results} - set(created_ids)
-    assert shared_ids == set()  # every duplicate add returned the winner's id
+    shared_ids = {page_id for page_id, _ in shared_results}
+    assert len(shared_ids) == 1  # every add of the shared payload returned one id...
+    (shared_id,) = shared_ids
+    shared_page = store.get_page(shared_id)
+    assert shared_page is not None and shared_page.url == "http://shared.example.com/"  # ...its own
     assert store.stats()["pages"] == total + 1
     assert store.queue_counts()["queued"] == total
     assert store.budget_remaining()["fetches"] == cfg.daily_fetches - total
@@ -782,6 +804,7 @@ def test_utc_day_follows_the_injected_clock(cfg: Config) -> None:
     fixed = FakeClock(datetime(1999, 12, 31, 23, 0, tzinfo=UTC).timestamp())
     with Store(cfg, clock=fixed) as store:
         add(store, "http://y2k.example.com/", "party", raw=b"<p>party</p>")
+        store.record_fetch("http://y2k.example.com/")
         assert store.host_fetches_today("y2k.example.com") == 1
         assert (cfg.warc_root / "wayback" / "1999" / "12" / "31.warc.gz").is_file()
         fixed.advance(timedelta(hours=2).total_seconds())
@@ -805,8 +828,365 @@ def test_locate_leads_from_a_page_to_its_row_text_and_warc_record(store: Store) 
     assert store.get_text(where["id"]) == "found by digest"
     assert store.read_warc_record(where["warc_path"], where["warc_offset"])["body"] == raw
 
-    assert store.locate(sha1_b32(b"text only, no record")) == {
-        "id": text_id, "warc_path": None, "warc_offset": None,
-    }  # fmt: skip
+    text_page = store.get_page(text_id)
+    assert text_page is not None and text_page.digest is None  # no payload, no digest
+    assert store.locate(None) is None
+    assert store.locate(sha1_b32(b"text only, no record")) is None
     assert store.locate("sha1:" + sha1_b32(raw).lower())["id"] == page_id  # type: ignore[index]
     assert store.locate("NOSUCHDIGEST") is None and store.locate(None) is None
+
+
+# ------------------------------------------- fixes from the adversarial review
+
+
+DAY_FILE = Path("wayback") / "2026" / "03" / "01.warc.gz"
+
+
+def _rows(store: Store) -> list[sqlite3.Row]:
+    return store._conn.execute(  # noqa: SLF001
+        "SELECT id, url, warc_path, warc_offset FROM pages ORDER BY id"
+    ).fetchall()
+
+
+def _walk(day_file: Path) -> list[tuple[str, str | None]]:
+    """(type, target URI) of every record, read front to back as pywb's indexer does."""
+    out = []
+    with open(day_file, "rb") as handle:
+        for record in ArchiveIterator(handle):
+            out.append((record.rec_type, record.rec_headers.get_header("WARC-Target-URI")))
+            record.content_stream().read()
+    return out
+
+
+def test_a_failed_append_is_undone_while_the_write_lock_is_held(
+    store: Store, cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(store, "http://example.com/ok", "fine", raw=b"<p>fine</p>")
+    size = (cfg.warc_root / DAY_FILE).stat().st_size
+    seen: list[bool] = []
+    undo = store._undo_append  # noqa: SLF001
+
+    def watched(appended: object) -> None:
+        seen.append(store._conn.in_transaction)  # noqa: SLF001 - BEGIN IMMEDIATE still held?
+        undo(appended)  # type: ignore[arg-type]
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "_undo_append", watched)
+    monkeypatch.setattr(store, "_insert_links", boom)
+    with pytest.raises(RuntimeError):
+        add(store, "http://example.com/bad", "bad", raw=b"<p>bad</p>")
+    assert seen == [True]  # no other process could append before the cut
+    assert (cfg.warc_root / DAY_FILE).stat().st_size == size
+
+
+class _CommitThenInterrupt:
+    """A connection whose COMMIT succeeds and is then followed by a Ctrl-C."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+        cursor = self._conn.execute(sql, *args)
+        if sql == "COMMIT":
+            raise KeyboardInterrupt
+        return cursor
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+def test_an_interrupt_after_commit_keeps_the_warc_record(store: Store) -> None:
+    real = store._conn  # noqa: SLF001
+    store._conn = _CommitThenInterrupt(real)  # type: ignore[assignment]  # noqa: SLF001
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            add(store, "http://example.com/kept", "kept", raw=b"<p>kept</p>")
+    finally:
+        store._conn = real  # noqa: SLF001
+    (row,) = _rows(store)
+    assert store.read_warc_record(row["warc_path"], row["warc_offset"])["body"] == b"<p>kept</p>"
+    assert add(store, "http://example.com/kept", "kept", raw=b"<p>kept</p>") == (row["id"], False)
+
+
+def test_the_first_failed_add_of_a_day_leaves_no_day_file(
+    store: Store, cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "_insert_links", boom)
+    with pytest.raises(RuntimeError):
+        add(store, "http://example.com/bad", "bad", raw=b"<p>bad</p>")
+    assert not (cfg.warc_root / DAY_FILE).exists()
+    monkeypatch.undo()
+    page_id, _ = add(store, "http://example.com/good", "good", raw=b"<p>good</p>")
+    assert _walk(cfg.warc_root / DAY_FILE) == [
+        ("warcinfo", None),
+        ("response", "http://example.com/good"),
+    ]
+    (row,) = _rows(store)
+    assert store.read_warc_record(row["warc_path"], row["warc_offset"])["body"] == b"<p>good</p>"
+
+
+def test_a_failed_write_of_the_record_cuts_the_file_back(
+    store: Store, cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pastsearch.store as store_module
+
+    add(store, "http://example.com/ok", "fine", raw=b"<p>fine</p>")
+    size = (cfg.warc_root / DAY_FILE).stat().st_size
+
+    def failing_fsync(fd: int) -> None:
+        raise OSError("I/O error")
+
+    monkeypatch.setattr(store_module.os, "fsync", failing_fsync)
+    with pytest.raises(OSError):
+        add(store, "http://example.com/bad", "bad", raw=b"<p>bad</p>")
+    monkeypatch.undo()
+    assert (cfg.warc_root / DAY_FILE).stat().st_size == size
+    assert store.stats()["pages"] == 1
+
+
+def test_a_torn_tail_is_cut_off_before_the_next_append(store: Store, cfg: Config) -> None:
+    add(store, "http://example.com/first", "first", raw=b"<p>first</p>")
+    day_file = cfg.warc_root / DAY_FILE
+    good = day_file.stat().st_size
+    # A kill during the write of the next record: the start of a gzip member, no end.
+    whole = gzip.compress(b"WARC/1.0\r\nWARC-Type: response\r\n" + b"x" * 4000)
+    with open(day_file, "ab") as handle:
+        handle.write(whole[: len(whole) // 2])
+    add(store, "http://example.com/second", "second", raw=b"<p>second</p>")
+    rows = _rows(store)
+    assert rows[1]["warc_offset"] == good  # written where the committed data ended
+    assert _walk(day_file) == [
+        ("warcinfo", None),
+        ("response", "http://example.com/first"),
+        ("response", "http://example.com/second"),
+    ]
+
+
+def test_a_torn_tail_of_an_older_store_is_found_by_reading_the_file(
+    store: Store, cfg: Config
+) -> None:
+    add(store, "http://example.com/first", "first", raw=b"<p>first</p>")
+    day_file = cfg.warc_root / DAY_FILE
+    good = day_file.stat().st_size
+    with store._tx() as conn:  # noqa: SLF001 - a store written before the length was kept
+        conn.execute("DELETE FROM meta WHERE key LIKE 'warc_end:%'")
+    with open(day_file, "ab") as handle:
+        handle.write(b"\x1f\x8b\x08\x00garbage from a crash")
+    add(store, "http://example.com/second", "second", raw=b"<p>second</p>")
+    assert _rows(store)[1]["warc_offset"] == good
+    assert [uri for _, uri in _walk(day_file)] == [
+        None,
+        "http://example.com/first",
+        "http://example.com/second",
+    ]
+
+
+def test_an_archive_capture_without_a_capture_time_is_refused(store: Store, cfg: Config) -> None:
+    for capture_ts in (None, "2009-02-30T00:00:00Z", "someday"):
+        page = Page(url="http://example.com/", host="", source="wayback", capture_ts=capture_ts)
+        with pytest.raises(ValueError, match="capture_ts"):
+            store.add_page(page, "text", raw=b"<p>text</p>")
+    assert store.stats()["pages"] == 0
+    assert list(cfg.warc_root.rglob("*.warc.gz")) == []
+    # A live fetch with no time is a capture of now, as before.
+    live = Page(url="http://example.com/", host="", source="live")
+    page_id, _ = store.add_page(live, "text", raw=b"<p>text</p>")
+    assert store.get_page(page_id).capture_ts == "2026-03-01T12:00:00Z"  # type: ignore[union-attr]
+
+
+def test_a_dateline_after_the_capture_is_dropped(store: Store) -> None:
+    page_id, _ = add(
+        store, "http://example.com/zebra", "zebra stripes", raw=b"<p>zebra</p>",
+        capture_ts="20090101000000", dateline="2012-06-01",
+    )  # fmt: skip
+    page = store.get_page(page_id)
+    assert page is not None and page.dateline is None and page.date_basis == "capture"
+    assert store.search_fts("zebra", date_from="2012", date_to="2012") == []
+    assert [p.url for p in store.search_fts("zebra", date_from="2009", date_to="2009")] == [
+        "http://example.com/zebra"
+    ]
+    same_day, _ = add(
+        store, "http://example.com/same-day", "posted and crawled", raw=b"<p>same day</p>",
+        capture_ts="2009-01-01T08:00:00Z", dateline="2009-01-01",
+    )  # fmt: skip
+    assert store.get_page(same_day).dateline == "2009-01-01"  # type: ignore[union-attr]
+
+
+def test_the_same_bytes_from_an_earlier_capture_are_remembered(store: Store) -> None:
+    raw = html("Home", "Welcome to my homepage.")
+    first = add(store, "http://example.com/", "Welcome to my homepage.", raw=raw,
+                capture_ts="2012-01-01T00:00:00Z")  # fmt: skip
+    again = add(store, "http://example.com/", "Welcome to my homepage.", raw=raw,
+                capture_ts="2005-01-01T00:00:00Z")  # fmt: skip
+    mirror = add(store, "http://mirror.example.org/", "Welcome to my homepage.", raw=raw,
+                 capture_ts="2007-07-07T00:00:00Z", source="arquivo")  # fmt: skip
+    assert first[1] and again == (first[0], False) and mirror == (first[0], False)
+    assert store.stats()["pages"] == 1  # still one body, one WARC record
+
+    found = store.find_capture("http://example.com/", "2005")
+    assert found is not None and found.capture_ts == "2005-01-01T00:00:00Z"
+    newest = store.find_capture("http://example.com/")
+    assert newest is not None and newest.capture_ts == "2012-01-01T00:00:00Z"
+    copy = store.find_capture("http://mirror.example.org/")
+    assert copy is not None and copy.url == "http://mirror.example.org/"
+    assert copy.source == "arquivo" and copy.capture_ts == "2007-07-07T00:00:00Z"
+
+    hits = store.search_fts("homepage", date_from="2005", date_to="2005")
+    assert [h.capture_ts for h in hits] == ["2005-01-01T00:00:00Z"]  # dated by its 2005 capture
+    assert hits[0].url == "http://example.com/" and hits[0].date_basis == "capture"
+    # Recording the same sighting twice changes nothing.
+    add(store, "http://example.com/", "Welcome to my homepage.", raw=raw,
+        capture_ts="2005-01-01T00:00:00Z")  # fmt: skip
+    count = store._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0]  # noqa: SLF001
+    assert count == 2
+
+
+def test_a_text_only_row_is_completed_when_its_body_arrives(store: Store, cfg: Config) -> None:
+    raw = html("Post", "the full post about netbooks and their keyboards")
+    digest = sha1_b32(raw)
+    snippet = Page(url="http://blog.example.com/post", host="", source="arquivo", digest=digest)
+    snippet_id, created = store.add_page(snippet, "short search snippet")
+    assert created and not store.has_digest(digest)  # no body yet: the fetch must not skip it
+
+    body = Page(url="http://blog.example.com/post", host="", source="wayback",
+                capture_ts="2009-05-12T00:00:00Z")  # fmt: skip
+    page_id, created = store.add_page(body, "the full post about netbooks", raw=raw)
+    assert (page_id, created) == (snippet_id, True)
+    assert store.has_digest(digest)
+    assert store.get_text(page_id) == "the full post about netbooks"
+    where = store.locate(digest)
+    assert where is not None and where["warc_path"] == "wayback/2026/03/01.warc.gz"
+    assert store.read_warc_record(where["warc_path"], where["warc_offset"])["body"] == raw
+    page = store.get_page(page_id)
+    assert page is not None and page.source == "wayback"
+    assert page.capture_ts == "2009-05-12T00:00:00Z"
+    assert [h.url for h in store.search_fts("keyboards netbooks")] == [
+        "http://blog.example.com/post"
+    ]
+    assert store.search_fts("snippet") == []  # the FTS index followed the update
+
+
+def test_text_only_pages_of_different_urls_never_collapse(store: Store) -> None:
+    one = add(store, "http://one.example.com/", "")
+    two = add(store, "http://two.example.com/", "")
+    assert one[1] and two[1] and one[0] != two[0]
+    found = store.find_capture("http://two.example.com/")
+    assert found is not None and found.url == "http://two.example.com/"
+    assert add(store, "http://two.example.com/", "") == (two[0], False)  # same URL and text
+
+
+def test_a_cache_row_from_the_future_is_not_fresh(cfg: Config) -> None:
+    clock = FakeClock()
+    with Store(cfg, clock=clock) as store:
+        clock.advance(365 * DAY)  # the host booted with its clock a year ahead
+        store.cache_put("k", [{"row": 1}])
+        clock.advance(-365 * DAY)  # NTP steps it back
+        clock.advance(300 * DAY)
+        assert store.cache_get("k", 7) is None
+        store.cache_put("k", [{"row": 2}])
+        clock.advance(30.0)  # a little skew either way is fine
+        assert store.cache_get("k", 7) == [{"row": 2}]
+
+
+def test_every_fetch_of_a_host_counts_even_when_nothing_new_is_stored(store: Store) -> None:
+    body = b"<p>This domain is parked.</p>"
+    for i in range(5):
+        url = f"http://spam-host.example.com/p{i}"
+        store.record_fetch(url)  # what the fetch path does for every attempt
+        add(store, url, "This domain is parked.", raw=body, source="live")
+    assert store.stats()["pages"] == 1
+    assert store.host_fetches_today("spam-host.example.com") == 5
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """A symlink to a folder, or on Windows without that privilege a junction; else skip."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return
+        except (ImportError, OSError):
+            pass
+    pytest.skip("cannot create a folder link here")
+
+
+def test_a_source_folder_linked_to_another_disk_still_works(
+    cfg: Config, clock: FakeClock, tmp_path: Path
+) -> None:
+    other_disk = tmp_path / "big-disk" / "wayback"
+    other_disk.mkdir(parents=True)
+    cfg.warc_root.mkdir(parents=True)
+    _link_folder(cfg.warc_root / "wayback", other_disk)
+    with Store(cfg, clock=clock) as store:
+        add(store, "http://example.com/linked", "linked", raw=b"<p>linked</p>")
+        (row,) = _rows(store)
+        assert row["warc_path"] == "wayback/2026/03/01.warc.gz"
+        assert (other_disk / "2026" / "03" / "01.warc.gz").is_file()
+        record = store.read_warc_record(row["warc_path"], row["warc_offset"])
+        assert record["body"] == b"<p>linked</p>"
+        size = (other_disk / "2026" / "03" / "01.warc.gz").stat().st_size
+        assert store.stats()["warc_bytes"] == size
+        for bad in ("../outside.warc.gz", "wayback/../../outside.warc.gz", "C:evil.warc.gz"):
+            with pytest.raises(ValueError):
+                store.read_warc_record(bad, 0)
+
+
+def test_fts_follows_updates_and_deletes(store: Store) -> None:
+    page_id, _ = add(store, "http://example.com/a", "an aardvark at dawn", title="Aardvark")
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE pages SET title = 'Zebra', text = 'a zebra at dusk' WHERE id = ?", (page_id,)
+        )
+    assert store.search_fts("aardvark") == []
+    assert [p.url for p in store.search_fts("zebra")] == ["http://example.com/a"]
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
+        conn.execute("DELETE FROM pages WHERE id = ?", (page_id,))
+    assert store.search_fts("zebra") == []
+    with store._tx() as conn:  # noqa: SLF001
+        conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
+
+
+def test_two_stores_writing_at_once_keep_every_record_whole(cfg: Config) -> None:
+    frozen = FakeClock(frozen=True)  # both write the same day file
+    per_store = 15
+    errors: list[BaseException] = []
+    start = threading.Barrier(2)
+
+    def writer(store: Store, name: str) -> None:
+        try:
+            start.wait()
+            for i in range(per_store):
+                body = f"<p>{name} page {i} okapi</p>".encode()
+                add(store, f"http://{name}.example.com/{i}", f"{name} {i} okapi", raw=body)
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    with Store(cfg, clock=frozen) as one, Store(cfg, clock=frozen) as two:
+        threads = [
+            threading.Thread(target=writer, args=(one, "server")),
+            threading.Thread(target=writer, args=(two, "worker")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        rows = _rows(one)
+        assert len(rows) == 2 * per_store
+        for row in rows:
+            record = one.read_warc_record(row["warc_path"], row["warc_offset"])
+            assert record["warc_headers"]["WARC-Target-URI"] == row["url"]
+        walked = _walk(cfg.warc_root / DAY_FILE)
+        assert sum(1 for kind, _ in walked if kind == "response") == len(rows)

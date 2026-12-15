@@ -4,7 +4,10 @@ Everything that serves an answer (the CLI, the MCP server, the frontier worker)
 builds one ``App`` and passes it around. Keeping a single ``Net`` matters: the
 token buckets, the per-host rate-limit holds and the offline detector live on
 that object, so the tools and the worker share the Archive's pace only when
-they share the ``Net`` (brief section 5).
+they share the ``Net`` (brief section 5). Across processes the ``Net`` takes an
+``ArchiveLock`` on ``data_root/archive.lock`` at its first Wayback request: a
+second process that tries to reach the Archive at the same time gets
+``ArchiveBusy`` and nothing is sent, so two processes never double the pace.
 
 Lanes added in later milestones (the Wayback client, Common Crawl, Arquivo.pt,
 the Delicious map, search, fetch, the frontier) become lazy attributes of this
@@ -23,12 +26,15 @@ from collections.abc import Callable
 import httpx
 
 from pastsearch.config import Config, load_config
-from pastsearch.net import Net
+from pastsearch.net import ArchiveLock, Net
 from pastsearch.store import Store
 
-__all__ = ["App"]
+__all__ = ["ARCHIVE_LOCK_NAME", "App"]
 
 log = logging.getLogger("pastsearch")
+
+# The file under data_root whose lock marks the one process sending Wayback traffic.
+ARCHIVE_LOCK_NAME = "archive.lock"
 
 
 class App:
@@ -57,7 +63,14 @@ class App:
         self._closed = False
         self.store = Store(self.cfg, clock=wall_clock)
         try:
-            self.net = Net(self.cfg, transport=transport, clock=clock, sleep=sleep)
+            # One process at a time sends to the Archive (brief §5); see ArchiveLock.
+            self.net = Net(
+                self.cfg,
+                transport=transport,
+                clock=clock,
+                sleep=sleep,
+                archive_lock=ArchiveLock(self.cfg.data_root / ARCHIVE_LOCK_NAME),
+            )
         except BaseException:
             self.store.close()
             raise

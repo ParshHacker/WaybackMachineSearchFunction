@@ -27,7 +27,9 @@ The groundwork. No lane talks to a real service yet, and every test is offline.
   - Tests for `models` and `cli`, and a Python 3.12 grammar check of every file.
 - `DECISIONS.md` records every default and deviation.
 
-Tests: **485 passed** (`python -m pytest -q`, Python 3.15.2 on the dev machine). `ruff check .` is clean.
+- Fixes from the adversarial review: per-hop, host-based Wayback accounting (redirects and "live" requests to archive.org are capped, paced and held); holds and the uplink re-checked after the bucket wait; an overall deadline and the `max_body_bytes` cap in `Net.get`; a cross-process Archive lock; probes never wasted by live or refused requests; one dead service no longer takes the uplink offline; a 10 s floor on Retry-After, measured against the response's Date; Wayback requests outside a budget fail loudly; config rates capped at the Archive's limits; no proxies from the environment; no free-text datelines; comments kept out of dated text; archive replay links unwrapped; layout wrappers not taken for blogrolls; IDNA 2008 hosts and dot-segment removal in `url_key`; WARC undo before rollback, never after commit, and torn tails cut off; sightings of known payloads kept; text-only rows no longer collapse and are completed by their body; archive captures need a capture time; datelines after the capture dropped; a per-host fetch counter; future-stamped cache rows expire; symlinked WARC folders work; `lxml` and `idna` declared; a ruff-based Python 3.12 syntax guard; and new tests for the FTS triggers, rollbacks and two writing stores.
+
+Tests: **576 passed** (`python -m pytest -q`, Python 3.15.2 on the dev machine). `ruff check .` is clean.
 
 Not yet done: a test run on the Python 3.12 deployment host. The operator's User-Agent contact is also still the placeholder.
 

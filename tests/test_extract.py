@@ -81,12 +81,29 @@ def test_title_from_trafilatura_when_it_is_not_part_of_the_title_element() -> No
 # ---------------------------------------------------------------------- text
 
 
-def test_text_has_the_post_and_its_comments(blog_2009: Extracted, blog_2010: Extracted) -> None:
+def test_text_has_the_post_but_not_its_comments(blog_2009: Extracted, blog_2010: Extracted) -> None:
     assert "The battery is the real story." in blog_2009.text
     assert "It is the computer I actually carry." in blog_2009.text
-    assert "Glad it works for you." in blog_2009.text  # a comment
     assert "The screen is what I keep coming back to." in blog_2010.text
-    assert "Colour comics are the reason I am getting one." in blog_2010.text  # a comment
+    # Comments can be written years after the post, and the text is dated by the
+    # post's dateline, so they stay out of it.
+    assert "Glad it works for you." not in blog_2009.text
+    assert "Colour comics are the reason I am getting one." not in blog_2010.text
+
+
+def test_a_comment_written_years_later_is_not_dated_by_the_post() -> None:
+    page = (
+        "<html><head><title>Netbooks</title>"
+        '<meta property="article:published_time" content="2009-05-01T10:00:00Z"></head><body>'
+        f'<div class="post"><h1>Netbooks</h1><p>{_prose(6)}</p></div>'
+        '<div id="comments" class="comments"><ol class="commentlist"><li class="comment">'
+        "<p>Bob said on March 3, 2014: Who still uses this? The iPhone 6 and Chrome made "
+        "all of this obsolete years ago.</p></li></ol></div></body></html>"
+    )
+    result = extract(page, "http://oldblog.example/netbooks.html", "20150310000000")
+    assert result.dateline == "2009-05-01"
+    assert "iPhone 6" not in result.text and "obsolete" not in result.text
+    assert "harvest" in result.text
 
 
 @pytest.mark.parametrize(
@@ -471,3 +488,79 @@ def test_parked_signals_add_up_and_one_is_not_enough() -> None:
     assert looks_parked(long_page, url) is False
     assert looks_parked("", url) is False
     assert looks_parked("   ", url) is False
+
+
+# ------------------------------------------- fixes from the adversarial review
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Back in 1998 I had a Nokia and it was the best phone I ever owned.",
+        "My first phone arrived on May 1, 2004, and I still remember the box.",
+        "Copyright 2003-2015 Small Phone Notes. All rights reserved.",
+    ],
+)
+def test_a_date_only_in_the_running_text_is_not_a_dateline(sentence: str) -> None:
+    page = (
+        "<html><head><title>Phones</title></head><body>"
+        f"<div><p>{_prose(3)}</p><p>{sentence}</p></div></body></html>"
+    )
+    assert extract(page, "http://phones.example/notes.html", "20150310000000").dateline is None
+
+
+def test_archive_replay_links_lead_to_the_sites_they_replay() -> None:
+    page = (
+        "<html><body>"
+        f'<div class="post"><p>{_prose(3)} <a href="http://news.example.org/story">news</a></p></div>'
+        '<div id="blogroll"><ul>'
+        '<li><a href="/web/20090101000000/http://friend.example.org/">Friend</a></li>'
+        '<li><a href="https://web.archive.org/web/20090101000000/http://pal.example.net/">Pal</a></li>'
+        '<li><a href="https://web.archive.org/">The Wayback Machine</a></li>'
+        "</ul></div></body></html>"
+    )
+    result = extract(page, "http://blog.example.com/post.html")
+    assert result.outlinks == [
+        "http://news.example.org/story",
+        "http://friend.example.org/",
+        "http://pal.example.net/",
+    ]
+    assert result.blogroll == ["http://friend.example.org/", "http://pal.example.net/"]
+
+
+def test_a_page_read_through_its_replay_link_resolves_against_the_original() -> None:
+    page = (
+        "<html><body>"
+        f'<p>{_prose(3)} <a href="other.html">other</a> <a href="/about/">about</a></p>'
+        "</body></html>"
+    )
+    replay = "https://web.archive.org/web/20090101000000/http://blog.example.com/2009/post.html"
+    result = extract(page, replay)
+    assert result.outlinks == [
+        "http://blog.example.com/2009/other.html",
+        "http://blog.example.com/about/",
+    ]
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["content-sidebar", "content-sidebar-wrap", "sidebar-right", "layout-with-sidebar",
+     "page-links-wrapper"],
+)  # fmt: skip
+@pytest.mark.parametrize(
+    "post",
+    ['<div class="post">{}</div>', "<article>{}</article>", '<main class="content">{}</main>'],
+)
+def test_a_layout_wrapper_named_after_its_sidebar_is_not_a_blogroll(
+    wrapper: str, post: str
+) -> None:
+    body = post.format(f'<p>{_prose(3)} <a href="http://news.example.org/story">a story</a></p>')
+    page = (
+        f'<html><body><div id="container" class="{wrapper}">{body}'
+        '<div class="side"><ul class="xoxo blogroll">'
+        '<li><a href="http://friend.example.net/">Friend</a></li></ul></div>'
+        "</div></body></html>"
+    )
+    result = extract(page, "http://blog.example.com/post.html")
+    assert result.blogroll == ["http://friend.example.net/"]
+    assert "http://news.example.org/story" in result.outlinks

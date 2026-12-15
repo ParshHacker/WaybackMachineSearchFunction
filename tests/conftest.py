@@ -21,11 +21,14 @@ from tests.helpers import FakeClock, FakeServer, Responder
 MakeNet = Callable[..., tuple[Net, FakeServer]]
 
 
+_PROXY_VARIABLES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+
+
 @pytest.fixture(autouse=True)
 def _no_pastsearch_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the operator's own PASTSEARCH_* variables out of every test."""
+    """Keep the operator's own PASTSEARCH_* and proxy variables out of every test."""
     for name in list(os.environ):
-        if name.upper().startswith("PASTSEARCH_"):
+        if name.upper().startswith("PASTSEARCH_") or name.upper() in _PROXY_VARIABLES:
             monkeypatch.delenv(name, raising=False)
 
 

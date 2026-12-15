@@ -16,6 +16,7 @@ from pastsearch.util import (
     to_iso,
     to_ts14,
     to_ymd,
+    unwrap_archive_url,
     url_key,
 )
 
@@ -522,3 +523,65 @@ def test_sha1_b32_shape() -> None:
     assert len(digest) == 32
     assert set(digest) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
     assert digest != sha1_b32(b"<html>hello</html> ")
+
+
+# ------------------------------------------- fixes from the adversarial review
+
+
+def test_international_hosts_use_idna_2008_like_browsers() -> None:
+    assert url_key("http://faß.de/") == url_key("http://xn--fa-hia.de/") == "de,xn--fa-hia)/"
+    assert url_key("http://faß.de/") != url_key("http://fass.de/")  # two different domains
+    assert host_of("http://faß.de/") == "xn--fa-hia.de"
+    assert host_of("http://BÜCHER.example/") == "xn--bcher-kva.example"
+    assert same_site("http://faß.de/a", "http://www.xn--fa-hia.de/b")
+
+
+@pytest.mark.parametrize(
+    "url, key",
+    [
+        ("http://example.com/a/../b", "com,example)/b"),
+        ("http://example.com/a/./b", "com,example)/a/b"),
+        ("http://example.com/a/b/../../c", "com,example)/c"),
+        ("http://example.com/a/b/..", "com,example)/a"),
+        ("http://example.com/../a", "com,example)/a"),
+        ("http://example.com/a/%2E%2E/b", "com,example)/b"),
+        ("http://example.com/a.b/c..d/", "com,example)/a.b/c..d"),
+    ],
+)
+def test_url_key_removes_dot_segments(url: str, key: str) -> None:
+    assert url_key(url) == key
+
+
+@pytest.mark.parametrize(
+    "replay, original",
+    [
+        ("https://web.archive.org/web/20090101000000id_/http://example.com/a?b=1",
+         "http://example.com/a?b=1"),
+        ("http://web.archive.org/web/2009/https://example.com/", "https://example.com/"),
+        ("http://blog.example.com/web/20090101000000/http://friend.example.org/",
+         "http://friend.example.org/"),
+        ("https://arquivo.pt/wayback/20090101000000/http://site.example.pt/",
+         "http://site.example.pt/"),
+        ("https://arquivo.pt/noFrame/replay/20090101000000im_/http://site.example.pt/i.png",
+         "http://site.example.pt/i.png"),
+        ("http://pywb:8080/wayback/20090101000000/http:/example.com/x", "http://example.com/x"),
+        ("https://web.archive.org/web/2010/https://web.archive.org/web/2009/http://deep.example/",
+         "http://deep.example/"),
+    ],
+)  # fmt: skip
+def test_unwrap_archive_url(replay: str, original: str) -> None:
+    assert unwrap_archive_url(replay) == original
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com/2009/05/post.html",
+        "https://web.archive.org/",
+        "http://example.com/web/20090101000000/not-a-url",
+        "mailto:someone@example.invalid",
+        "",
+    ],
+)
+def test_unwrap_archive_url_leaves_other_urls_alone(url: str) -> None:
+    assert unwrap_archive_url(url) == url

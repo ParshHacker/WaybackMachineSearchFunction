@@ -19,7 +19,7 @@ from pastsearch.app import App
 from pastsearch.config import Config
 from pastsearch.extract import decode_html, extract
 from pastsearch.models import Page
-from pastsearch.net import CapExceeded, Net, NetError, Offline, answer_budget
+from pastsearch.net import ArchiveBusy, CapExceeded, Net, NetError, Offline, answer_budget
 from pastsearch.store import Store
 from pastsearch.util import sha1_b32, to_iso
 from tests.helpers import FakeClock, FakeServer, Responder, fail_with
@@ -259,11 +259,37 @@ def test_offline_the_store_still_answers(cfg: Config, clock: FakeClock) -> None:
         app.store.add_page(page, "notes on the netbook keyboard")
         for _ in range(cfg.offline_after_failures):
             with pytest.raises(NetError, match="failed"):
-                app.net.get(CDX_URL, kind="cdx")
+                app.net.get(CDX_URL, kind="cdx", uncapped=True)
         assert app.net.uplink.offline
         sent = server.calls
         with pytest.raises(Offline):
-            app.net.get(CDX_URL, kind="cdx")
+            app.net.get(CDX_URL, kind="cdx", uncapped=True)
         assert server.calls == sent  # refused at once, nothing sent
         hits = app.store.search_fts("netbook keyboard")
         assert [hit.url for hit in hits] == ["http://oldblog.example/post"]
+
+
+def test_only_one_app_at_a_time_sends_to_the_archive(cfg: Config, clock: FakeClock) -> None:
+    """A second process (here a second App on the same data root) gets ArchiveBusy, unsent."""
+    server_app, server_one = make_app(cfg, clock)
+    cli_app, server_two = make_app(cfg, clock)
+    try:
+        with answer_budget(6):
+            assert server_app.net.get(CDX_URL, kind="cdx").status_code == 200
+            assert server_app.net.archive_lock is not None and server_app.net.archive_lock.held
+            with pytest.raises(ArchiveBusy):
+                cli_app.net.get(CDX_URL, kind="cdx")
+            with pytest.raises(ArchiveBusy):
+                cli_app.net.get(RAW_URL, kind="live")  # the Archive, whatever the kind
+            # Everything else still works from the second process.
+            assert cli_app.net.get("http://live.example.com/", kind="live").status_code == 200
+        assert server_two.hosts() == ["live.example.com"]
+        assert cli_app.net.wayback_requests == 0
+    finally:
+        server_app.close()  # the lock goes with the process (here: its Net)
+    try:
+        with answer_budget(6):
+            assert cli_app.net.get(CDX_URL, kind="cdx").status_code == 200
+        assert server_one.calls == 1 and server_two.calls == 2
+    finally:
+        cli_app.close()

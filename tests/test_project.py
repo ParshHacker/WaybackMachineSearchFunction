@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
+import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -17,8 +21,39 @@ SOURCES = sorted((ROOT / "pastsearch").glob("*.py")) + sorted((ROOT / "tests").r
 
 @pytest.mark.parametrize("path", SOURCES, ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_every_file_parses_with_the_python_312_grammar(path: Path) -> None:
-    # Catches syntax newer than the target (PEP 758 bare except lists, t-strings, ...).
+    # Best effort only: feature_version rejects some newer syntax (PEP 758 bare
+    # except lists, t-strings) but accepts other 3.15 forms such as ``lazy import``.
+    # The ruff check below is the real guard.
     ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
+
+
+def _py312_syntax_errors(*paths: Path) -> list[str]:
+    """ruff's invalid-syntax findings for Python 3.12 (ruff knows every newer grammar)."""
+    done = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", "--isolated",
+         "--target-version", "py312", "--select", "E9", "--output-format", "concise",
+         *map(str, paths)],
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )  # fmt: skip
+    return [line for line in done.stdout.splitlines() if "invalid-syntax" in line]
+
+
+needs_ruff = pytest.mark.skipif(
+    importlib.util.find_spec("ruff") is None, reason="ruff is not installed"
+)
+
+
+@needs_ruff
+def test_the_py312_guard_catches_syntax_the_ast_check_lets_through(tmp_path: Path) -> None:
+    newer = tmp_path / "newer.py"
+    newer.write_text("lazy import json\nflat = [*xs for xs in [[1], [2]]]\n", encoding="utf-8")
+    ast.parse(newer.read_text(encoding="utf-8"), feature_version=(3, 12))  # accepted here...
+    assert len(_py312_syntax_errors(newer)) == 2  # ...refused by the real guard
+
+
+@needs_ruff
+def test_no_file_uses_syntax_newer_than_python_312() -> None:
+    assert _py312_syntax_errors(ROOT / "pastsearch", ROOT / "tests") == []
 
 
 @pytest.mark.parametrize(
@@ -35,3 +70,33 @@ def test_pyproject_targets_python_312_and_reads_the_package_version() -> None:
     assert project["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "pastsearch.__version__"}
     assert project["project"]["scripts"]["pastsearch"] == "pastsearch.cli:main"
     assert pastsearch.__version__
+
+
+# Top-level import name -> distribution name, where they differ.
+_DISTRIBUTION_OF = {"yaml": "pyyaml"}
+
+
+def _third_party_imports() -> set[str]:
+    names: set[str] = set()
+    for path in sorted((ROOT / "pastsearch").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names.add(node.module.split(".")[0])
+    return {
+        name for name in names
+        if name != "pastsearch" and name not in sys.stdlib_module_names
+    }  # fmt: skip
+
+
+def test_every_third_party_import_is_a_declared_dependency() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = {
+        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
+        for requirement in project["project"]["dependencies"]
+    }
+    imported = {_DISTRIBUTION_OF.get(name, name).lower() for name in _third_party_imports()}
+    assert {"lxml", "idna", "httpx"} <= imported
+    assert imported - declared == set()

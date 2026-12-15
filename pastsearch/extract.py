@@ -28,7 +28,17 @@ import trafilatura
 from lxml import etree
 from lxml import html as lxml_html
 
-from pastsearch.util import end_of_day, host_of, now_utc, parse_date, same_site, url_key
+from pastsearch.util import (
+    ARCHIVE_HOSTS,
+    end_of_day,
+    host_matches,
+    host_of,
+    now_utc,
+    parse_date,
+    same_site,
+    unwrap_archive_url,
+    url_key,
+)
 
 __all__ = ["Extracted", "decode_html", "extract", "looks_parked"]
 
@@ -260,7 +270,9 @@ def _trafilatura(root: Any, url: str) -> tuple[str | None, str]:
             url=url or None,
             output_format="json",
             include_links=True,
-            include_comments=True,
+            # Comments are left out: they can be written years after the post,
+            # and the stored text is dated by the post's dateline (brief rule 4).
+            include_comments=False,
             with_metadata=True,
             # trafilatura looks for a date as part of its metadata; the dateline
             # is found separately below, so keep this pass cheap.
@@ -273,14 +285,9 @@ def _trafilatura(root: Any, url: str) -> tuple[str | None, str]:
         return None, ""
     title = data.get("title")
     title = (_one_line(title) or None) if isinstance(title, str) else None
-    parts = []
-    for key in ("text", "comments"):
-        value = data.get(key)
-        if isinstance(value, str):
-            cleaned = _clean_text(_MD_LINK_RE.sub(r"\1", value))
-            if cleaned:
-                parts.append(cleaned)
-    return title, "\n\n".join(parts)
+    value = data.get("text")
+    text = _clean_text(_MD_LINK_RE.sub(r"\1", value)) if isinstance(value, str) else ""
+    return title, text
 
 
 def _choose_title(found: str | None, page_title: str | None) -> str | None:
@@ -357,7 +364,10 @@ def _dateline(root: Any, url: str, capture_ts: str | None) -> str | None:
     now = now_utc()
     if capture is not None and capture > now:
         capture = now  # a capture from the future is bad data, not a licence
-    options: dict[str, Any] = {"original_date": True, "extensive_search": True}
+    # extensive_search=False: htmldate's default (True) falls back to the earliest
+    # date or bare year anywhere in the body ("Back in 1998 I had ..."), which is
+    # not when the page was written. Only structured dates and URL patterns count.
+    options: dict[str, Any] = {"original_date": True, "extensive_search": False}
     if url:
         options["url"] = url  # used for date patterns in the path, never fetched
     bound = end_of_day(capture) if capture is not None else None
@@ -385,7 +395,13 @@ _LAYOUT_FLAG_RE = re.compile(r"(?:no|has|with|without|hide|show)[-_]", re.IGNORE
 
 
 def _absolute(raw: str | None, base: str) -> str | None:
-    """An absolute http(s) URL without its fragment, or None for anything else."""
+    """An absolute http(s) URL without its fragment, or None for anything else.
+
+    A link into an archive's replay (``/web/<ts>/<url>``, absolute or relative)
+    is unwrapped to the address it replays; a link that still points at an
+    archive after that (its home page, a search) is dropped, because it is not
+    a site of the period and must never reach the frontier as a live URL.
+    """
     if not raw:
         return None
     href = _HREF_STRIP_RE.sub("", raw).strip()
@@ -398,17 +414,48 @@ def _absolute(raw: str | None, base: str) -> str | None:
         return None
     if parts.scheme not in ("http", "https") or not parts.netloc or not host_of(link):
         return None
+    link = unwrap_archive_url(link)
+    if host_matches(link, ARCHIVE_HOSTS):
+        return None
     return link
 
 
-def _in_link_list(el: Any) -> bool:
-    """True when an element up the tree (below <body>) is a sidebar, blogroll or link list."""
+# id or class tokens of the main content: "post", "entry-content", "post-412",
+# "hentry", "content", "main-wrapper". "widget-content" or "sidebar-content" are not.
+_MAIN_CONTENT_RE = re.compile(
+    r"^(?:post|posts|entry|entries|hentry|content|main|article)"
+    r"(?:[-_](?:body|content|text|inner|outer|area|wrap|wrapper|main|[0-9]+))?$",
+    re.IGNORECASE,
+)
+
+
+def _holds_main_content(el: Any) -> bool:
+    """True when the element contains the page's main content (an article, a post)."""
+    for inner in el.iterdescendants():
+        if _tag(inner) in ("article", "main"):
+            return True
+        names = f"{inner.get('id') or ''} {inner.get('class') or ''}".split()
+        if any(_MAIN_CONTENT_RE.match(n) for n in names):
+            return True
+    return False
+
+
+def _in_link_list(el: Any, wrappers: dict[Any, bool]) -> bool:
+    """True when an element up the tree (below <body>) is a sidebar, blogroll or link list.
+
+    A layout wrapper named after its sidebar ("content-sidebar-wrap",
+    "layout-with-sidebar") holds the post as well, so an ancestor that contains
+    the main content does not count. ``wrappers`` caches that check per element.
+    """
     for ancestor in el.iterancestors():
         if _tag(ancestor) in ("body", "html"):
             return False
         names = f"{ancestor.get('id') or ''} {ancestor.get('class') or ''}".split()
         if any(_BLOGROLL_RE.search(n) and not _LAYOUT_FLAG_RE.match(n) for n in names):
-            return True
+            if ancestor not in wrappers:
+                wrappers[ancestor] = _holds_main_content(ancestor)
+            if not wrappers[ancestor]:
+                return True
     return False
 
 
@@ -420,6 +467,7 @@ def _links(root: Any, url: str) -> tuple[list[str], list[str]]:
         joined = _absolute(base_el.get("href"), url)
         base = joined or base
     own = url_key(url)
+    wrappers: dict[Any, bool] = {}
     outlinks: list[str] = []
     blogroll: list[str] = []
     seen_out: set[str] = set()
@@ -435,7 +483,7 @@ def _links(root: Any, url: str) -> tuple[list[str], list[str]]:
         if key not in seen_out:
             seen_out.add(key)
             outlinks.append(link)
-        if key not in seen_roll and not same_site(link, url) and _in_link_list(el):
+        if key not in seen_roll and not same_site(link, url) and _in_link_list(el, wrappers):
             seen_roll.add(key)
             blogroll.append(link)
     return outlinks, blogroll
@@ -488,9 +536,10 @@ def extract(html: bytes | str, url: str, capture_ts: str | None = None) -> Extra
     day is impossible and is dropped. Without a capture the dateline is still
     only what the page says, never today's date.
 
-    The text is trafilatura's main content with the comments after it (comments
-    on old blogs are period opinion too), or, when trafilatura finds nothing,
-    the visible text read by the standard library's parser. Empty or garbage
+    The text is trafilatura's main content without the comments (a comment may
+    be written years after the post, and the text is dated by the post), or,
+    when trafilatura finds nothing, the visible text read by the standard
+    library's parser. Empty or garbage
     input gives an empty ``Extracted``; this function does not raise.
     """
     if isinstance(html, (bytes, bytearray, memoryview)):
@@ -500,7 +549,9 @@ def extract(html: bytes | str, url: str, capture_ts: str | None = None) -> Extra
     else:
         markup = ""
     markup = _CONTROL_RE.sub("", markup)
-    url = url.strip() if isinstance(url, str) else ""
+    # A page read from a replay link is the page it replays: links resolve against
+    # the original address, and the replay's timestamp is not read as a date.
+    url = unwrap_archive_url(url.strip()) if isinstance(url, str) else ""
     if not markup.strip():
         return Extracted()
 

@@ -5,10 +5,12 @@ offline and never fetched twice (brief section 7).
 
 SQLite (``cfg.db_path``)
     ``pages`` (one row per distinct payload digest) with an FTS5 index over
-    title and text, ``links`` (outlinks and blogroll links of each page),
+    title and text, ``captures`` (other URLs and times at which a stored
+    payload was seen), ``links`` (outlinks and blogroll links of each page),
     ``cdx_cache`` (remote answers with their fetch time), ``queue`` (the
     snowball frontier), ``budget`` (the worker's daily spend, per UTC day) and
-    ``meta`` (small JSON values such as the last worker run).
+    ``host_fetches`` (fetch attempts per host and UTC day) and ``meta`` (small
+    JSON values such as the last worker run).
 
 WARC (``cfg.warc_root / <source> / YYYY / MM / DD.warc.gz``)
     One ``response`` record per stored page, each its own gzip member, so a
@@ -29,7 +31,11 @@ Concurrency
     the files: every write runs in a ``BEGIN IMMEDIATE`` transaction, and the
     WARC append happens inside it, so the SQLite write lock is also the lock
     that keeps two appends to a day file from interleaving. If the database
-    write fails after the append, the day file is cut back to its old length.
+    write fails after the append, the day file is cut back to its old length
+    before the lock is released. The committed length of each day file is kept
+    in ``meta`` in the same transaction, and every append first cuts the file
+    back to it, so a record torn by a kill or a power cut (or written and never
+    committed) never stays between two good ones.
 """
 
 from __future__ import annotations
@@ -44,7 +50,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -60,6 +66,7 @@ from pastsearch.models import Page, date_basis_for
 from pastsearch.util import end_of_day, host_of, parse_date, sha1_b32, to_iso, to_ts14, url_key
 
 __all__ = [
+    "ARCHIVE_SOURCES",
     "LINK_KINDS",
     "QUEUE_STATES",
     "Store",
@@ -70,7 +77,7 @@ __all__ = [
 QUEUE_STATES: tuple[str, ...] = ("queued", "done", "alive", "failed", "skipped")
 LINK_KINDS: tuple[str, ...] = ("outlink", "blogroll")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: the captures and host_fetches tables
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pages (
@@ -153,6 +160,31 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Other sightings of a stored payload: the same bytes at another URL or capture
+-- time. The page row keeps the body (and its one WARC record); these rows keep
+-- the evidence that the bytes also existed there and then.
+CREATE TABLE IF NOT EXISTS captures (
+    page_id INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    url_key TEXT NOT NULL,
+    capture_ts TEXT,
+    source TEXT NOT NULL,
+    origin_replay_url TEXT,
+    question TEXT,
+    added_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS captures_unique
+    ON captures(page_id, url_key, coalesce(capture_ts, ''));
+CREATE INDEX IF NOT EXISTS captures_url_key ON captures(url_key);
+
+-- Fetch attempts per host and UTC day, whatever came of them (per_host_daily_cap).
+CREATE TABLE IF NOT EXISTS host_fetches (
+    day TEXT NOT NULL,
+    host TEXT NOT NULL,
+    fetches INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, host)
+);
 """
 
 # Columns of a page row that become a Page.
@@ -161,10 +193,23 @@ _PAGE_COLUMNS = (
     "p.source, p.warc_path, p.origin_replay_url"
 )
 
-# The date a page "speaks for": its dateline, else its capture. A date-only
-# dateline (10 characters) is padded to the same 20-character ISO form as the
-# capture timestamps, so plain text comparison orders them correctly.
-_EFFECTIVE_DATE = "substr(coalesce(nullif(p.dateline, ''), p.capture_ts) || 'T00:00:00Z', 1, 20)"
+# The earliest known capture of a page's bytes: its own, or an earlier sighting.
+_SIGHTED = "(SELECT min(c.capture_ts) FROM captures c WHERE c.page_id = p.id)"
+_EARLIEST_CAPTURE = f"coalesce(min(p.capture_ts, {_SIGHTED}), p.capture_ts, {_SIGHTED})"
+
+# The date a page "speaks for": its dateline, else its earliest capture. A
+# date-only dateline (10 characters) is padded to the same 20-character ISO
+# form as the capture timestamps, so plain text comparison orders them correctly.
+_EFFECTIVE_DATE = (
+    f"substr(coalesce(nullif(p.dateline, ''), {_EARLIEST_CAPTURE}) || 'T00:00:00Z', 1, 20)"
+)
+
+# Sources whose bytes are an archive's capture: their capture time is a fact
+# from the archive and is never filled in with "now".
+ARCHIVE_SOURCES = frozenset({"wayback", "commoncrawl", "arquivo"})
+
+# Meta key of the committed length of one WARC day file.
+_WARC_END_KEY = "warc_end:"
 
 # HTTP headers that describe the transfer, not the payload. The stored payload
 # is decoded, so keeping them would make the record lie about its own bytes.
@@ -174,6 +219,7 @@ _TOKEN_RE = re.compile(r"\w+")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _DATE_ONLY_RE = re.compile(r"^[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?$|^[0-9]{6}(?:[0-9]{2})?$")
 _MAX_QUERY_TOKENS = 64
+_CACHE_CLOCK_SKEW = 60.0  # seconds a cache row may seem to come from the future
 _MAX_HEADER_CHARS = 2000
 _SNIPPET_TOKENS = 32
 _SNIPPET_FALLBACK_CHARS = 240
@@ -323,6 +369,73 @@ def read_warc_record_at(path: str | os.PathLike[str], offset: int) -> dict[str, 
     }
 
 
+def _last_good_end(path: Path) -> int:
+    """The byte offset just past the last WARC record that reads in full (0 when none does).
+
+    Used once for a day file whose committed length is not on record (a store
+    written before that was kept): a torn record at the tail is left out.
+    """
+    end = 0
+    try:
+        with open(path, "rb") as handle:
+            iterator = ArchiveIterator(handle)
+            for _record in iterator:
+                iterator.read_to_end()
+                end = iterator.get_record_offset() + iterator.get_record_length()
+    except Exception:  # a torn or foreign tail: keep what read in full before it
+        pass
+    return end
+
+
+@dataclass
+class _Sighting:
+    """One capture of a stored payload: where and when those bytes were seen."""
+
+    url: str
+    capture_ts: str | None
+    source: str
+    replay_url: str | None
+
+
+def _warc_bytes(root: Path) -> int:
+    """The size of every ``*.warc.gz`` under ``root``, following symlinked folders.
+
+    A source folder moved to another disk and linked back must still count
+    (``Path.rglob`` does not descend into symlinked folders). Each real folder
+    is visited once, so a link loop ends.
+    """
+    total = 0
+    visited: set[tuple[int, int]] = set()
+    for folder, dirs, files in os.walk(root, followlinks=True):
+        try:
+            info = os.stat(folder)
+        except OSError:
+            dirs[:] = []
+            continue
+        ident = (info.st_dev, info.st_ino)
+        if ident in visited:
+            dirs[:] = []
+            continue
+        visited.add(ident)
+        for name in files:
+            if name.endswith(".warc.gz"):
+                try:
+                    total += os.stat(os.path.join(folder, name)).st_size
+                except OSError:
+                    continue
+    return total
+
+
+def _earliest(row: sqlite3.Row, sightings: list[_Sighting]) -> _Sighting | None:
+    """The sighting older than the row's own capture, if there is one (the oldest such)."""
+    best: _Sighting | None = None
+    best_ts = row["capture_ts"]
+    for seen in sightings:
+        if seen.capture_ts and (best_ts is None or seen.capture_ts < best_ts):
+            best, best_ts = seen, seen.capture_ts
+    return best
+
+
 @dataclass
 class _Append:
     """Where one WARC append went, so it can be undone if the database write fails."""
@@ -362,7 +475,7 @@ class Store:
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(_SCHEMA)
             self._conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (json.dumps(SCHEMA_VERSION),),
             )
 
@@ -415,64 +528,112 @@ class Store:
         return row["origin_replay_url"]
 
     def _page(
-        self, row: sqlite3.Row, snippet: str | None = None, relevance: float | None = None
+        self,
+        row: sqlite3.Row,
+        snippet: str | None = None,
+        relevance: float | None = None,
+        sighting: _Sighting | None = None,
     ) -> Page:
+        """A Page from a row; with a sighting, as that capture of the same bytes."""
+        if sighting is None:
+            url, host, source = row["url"], row["host"], row["source"]
+            capture, replay = row["capture_ts"], self._replay_url(row)
+        else:
+            url, source, capture = sighting.url, sighting.source, sighting.capture_ts
+            host = host_of(url) or row["host"]
+            replay = sighting.replay_url or self._replay_url(row)
         return Page(
-            url=row["url"],
-            host=row["host"],
+            url=url,
+            host=host,
             title=row["title"],
             snippet=snippet,
-            source=row["source"],
-            capture_ts=row["capture_ts"],
+            source=source,
+            capture_ts=capture,
             dateline=row["dateline"],
             date_basis=row["date_basis"],
-            replay_url=self._replay_url(row),
+            replay_url=replay,
             digest=row["digest"],
             relevance=relevance,
         )
 
+    def _sightings(self, page_ids: Iterable[int]) -> dict[int, list[_Sighting]]:
+        """The other captures recorded for these pages, by page id."""
+        ids = sorted({int(i) for i in page_ids})
+        out: dict[int, list[_Sighting]] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in self._query(
+                "SELECT page_id, url, capture_ts, source, origin_replay_url FROM captures "
+                f"WHERE page_id IN ({marks})",
+                chunk,
+            ):
+                out.setdefault(int(r["page_id"]), []).append(
+                    _Sighting(r["url"], r["capture_ts"], r["source"], r["origin_replay_url"])
+                )
+        return out
+
     # ----------------------------------------------------------------- pages
 
     def has_digest(self, digest: str | None) -> bool:
-        """True when a page with this payload digest is already stored (``sha1:`` prefix allowed)."""
+        """True when the body with this payload digest is already stored (``sha1:`` prefix allowed).
+
+        Only a page whose bytes are in a WARC record counts: a text-only row that
+        carries an archive's digest (a search snippet) must not stop the fetch
+        of the body itself.
+        """
         key = _norm_digest(digest)
         if not key:
             return False
-        return bool(self._query("SELECT 1 FROM pages WHERE digest = ?", (key,)))
+        return bool(
+            self._query("SELECT 1 FROM pages WHERE digest = ? AND warc_path IS NOT NULL", (key,))
+        )
 
     def find_capture(self, url: str, capture_ts: object = None) -> Page | None:
         """The stored capture of ``url`` (matched on ``url_key``).
 
-        With ``capture_ts``, the capture nearest to that time; otherwise, or when
-        it is unreadable, the newest. Pages without a capture time come last.
+        Every capture counts, including the sightings of a payload first stored
+        under another URL or time. With ``capture_ts``, the capture nearest to
+        that time; otherwise, or when it is unreadable, the newest. Pages
+        without a capture time come last.
         """
         key = url_key(url)
         if not key:
             return None
-        rows = self._query(f"SELECT {_PAGE_COLUMNS} FROM pages p WHERE p.url_key = ?", (key,))
-        if not rows:
+        candidates: list[tuple[sqlite3.Row, _Sighting | None, str | None]] = [
+            (row, None, row["capture_ts"])
+            for row in self._query(
+                f"SELECT {_PAGE_COLUMNS} FROM pages p WHERE p.url_key = ?", (key,)
+            )
+        ]
+        for row in self._query(
+            f"SELECT {_PAGE_COLUMNS}, c.url AS s_url, c.capture_ts AS s_capture, "
+            "c.source AS s_source, c.origin_replay_url AS s_replay "
+            "FROM captures c JOIN pages p ON p.id = c.page_id WHERE c.url_key = ?",
+            (key,),
+        ):
+            seen = _Sighting(row["s_url"], row["s_capture"], row["s_source"], row["s_replay"])
+            candidates.append((row, seen, row["s_capture"]))
+        if not candidates:
             return None
         target = parse_date(capture_ts) if capture_ts is not None else None  # type: ignore[arg-type]
 
-        def when(row: sqlite3.Row) -> datetime | None:
-            return parse_date(row["capture_ts"]) if row["capture_ts"] else None
-
         if target is not None:
 
-            def distance(row: sqlite3.Row) -> tuple[float, int]:
-                at = when(row)
+            def distance(item: tuple[sqlite3.Row, _Sighting | None, str | None]) -> tuple:
+                at = parse_date(item[2]) if item[2] else None
                 gap = math.inf if at is None else abs((at - target).total_seconds())
-                return gap, -int(row["id"])
+                return gap, item[1] is not None, -int(item[0]["id"])
 
-            best = min(rows, key=distance)
+            row, seen, _ = min(candidates, key=distance)
         else:
 
-            def recency(row: sqlite3.Row) -> tuple[int, str, int]:
-                at = row["capture_ts"]
-                return (1 if at else 0), (at or ""), int(row["id"])
+            def recency(item: tuple[sqlite3.Row, _Sighting | None, str | None]) -> tuple:
+                at = item[2]
+                return (1 if at else 0), (at or ""), item[1] is None, int(item[0]["id"])
 
-            best = max(rows, key=recency)
-        return self._page(best)
+            row, seen, _ = max(candidates, key=recency)
+        return self._page(row, sighting=seen)
 
     def add_page(
         self,
@@ -490,27 +651,45 @@ class Store:
     ) -> tuple[int, bool]:
         """Store a page; returns ``(page id, created)``.
 
-        When the digest is already stored this returns ``(existing id, False)``
-        and writes nothing at all. ``page.digest`` None means the SHA-1 (base32)
-        of ``raw``, or of the UTF-8 text when there is no ``raw``.
+        ``page.digest`` None means the SHA-1 (base32) of ``raw``. A text-only
+        page (no ``raw``) with no digest is stored with none: two such pages
+        are the same only when their URL and text are.
+
+        When the payload is already stored this returns ``(existing id, False)``
+        and writes no WARC record, no page row and no links; if this call names
+        another URL or capture time for the same bytes, that sighting is
+        recorded (``find_capture`` and the search window then know it). One
+        exception: when the stored row has text only and this call brings the
+        body (``raw``), the row is completed with it and its WARC record, and
+        ``created`` is True.
 
         With ``raw``, one ``response`` record is appended to today's day file
-        for ``page.source``. Its ``WARC-Date`` is ``page.capture_ts``; a page
-        with ``raw`` but no capture time was captured now, and is stored so.
-        ``capture_ts`` is kept as ISO-8601 (``YYYY-MM-DDTHH:MM:SSZ``) and the
-        dateline as ``YYYY-MM-DD`` (or ISO-8601 when it carries a time); an
-        unreadable one is dropped. A ``date_basis`` of ``unknown``, or one whose
-        date is missing, is worked out again from what is there.
+        for ``page.source``. Its ``WARC-Date`` is ``page.capture_ts``. A live
+        (or local) page with ``raw`` and no capture time was captured now and
+        is stored so; for an archive source (``ARCHIVE_SOURCES``) a missing or
+        unreadable capture time is a ``ValueError``. ``capture_ts`` is kept as
+        ISO-8601 (``YYYY-MM-DDTHH:MM:SSZ``) and the dateline as ``YYYY-MM-DD``
+        (or ISO-8601 when it carries a time); an unreadable dateline, or one
+        later than the capture's day, is dropped. A ``date_basis`` of
+        ``unknown``, or one whose date is missing, is worked out again.
         """
         now = self._now()
         body_text = text or ""
-        digest = _norm_digest(page.digest) or sha1_b32(
-            raw if raw is not None else body_text.encode("utf-8")
-        )
+        digest = _norm_digest(page.digest) or (sha1_b32(raw) if raw is not None else None)
         capture = to_iso(page.capture_ts) if page.capture_ts else None  # type: ignore[arg-type]
         if raw is not None and capture is None:
+            if page.source in ARCHIVE_SOURCES:
+                raise ValueError(
+                    f"add_page: a {page.source} capture needs a readable capture_ts, "
+                    f"got {page.capture_ts!r}"
+                )
             capture = to_iso(now)
         dateline = _norm_dateline(page.dateline)
+        if dateline and capture:
+            # A page cannot have been written after the day it was captured.
+            written, bound = parse_date(dateline), end_of_day(capture)
+            if written is not None and bound is not None and written > bound:
+                dateline = None
         basis = page.date_basis
         if (
             basis == "unknown"
@@ -520,35 +699,50 @@ class Store:
             basis = date_basis_for(dateline, capture)
         asked = _one_line(question) or None
         host = host_of(page.url) or (page.host or "").strip().lower()
+        key = url_key(page.url)
         added_at = to_iso(now)
+        depth_value = int(depth)
+        useful_value = None if useful is None else float(useful)
 
         with self._lock:
             conn = self._conn
             conn.execute("BEGIN IMMEDIATE")
             appended: _Append | None = None
             try:
-                row = conn.execute("SELECT id FROM pages WHERE digest = ?", (digest,)).fetchone()
-                if row is not None:
-                    conn.execute("COMMIT")
-                    return int(row["id"]), False
-                if raw is not None:
-                    appended = self._append_warc(
-                        page=page,
-                        raw=raw,
-                        capture=capture or to_iso(now) or "",
-                        http_status=http_status,
-                        http_headers=http_headers,
-                        question=asked,
-                        now=now,
-                    )
-                cursor = conn.execute(
-                    "INSERT INTO pages(url, url_key, host, title, text, capture_ts, dateline, "
-                    "date_basis, digest, source, warc_path, warc_offset, question, added_at, "
-                    "depth, seeded, useful, origin_replay_url) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-                    (
+                if digest is not None:
+                    existing = conn.execute(
+                        "SELECT id, url, url_key, capture_ts, source, origin_replay_url, "
+                        "warc_path FROM pages WHERE digest = ?",
+                        (digest,),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        "SELECT id, url, url_key, capture_ts, source, origin_replay_url, "
+                        "warc_path FROM pages WHERE url_key = ? AND digest IS NULL AND text = ?",
+                        (key, body_text),
+                    ).fetchone()
+                upgrade = existing is not None and raw is not None and existing["warc_path"] is None
+                if existing is not None and not upgrade:
+                    self._record_sighting(
+                        conn, existing, page.url, key, capture, page.source, page.replay_url,
+                        asked, added_at,
+                    )  # fmt: skip
+                    result = (int(existing["id"]), False)
+                else:
+                    if raw is not None:
+                        appended = self._append_warc(
+                            conn,
+                            page=page,
+                            raw=raw,
+                            capture=capture or to_iso(now) or "",
+                            http_status=http_status,
+                            http_headers=http_headers,
+                            question=asked,
+                            now=now,
+                        )
+                    values = (
                         page.url,
-                        url_key(page.url),
+                        key,
                         host,
                         page.title,
                         body_text,
@@ -560,23 +754,83 @@ class Store:
                         appended.rel if appended else None,
                         appended.offset if appended else None,
                         asked,
-                        added_at,
-                        int(depth),
-                        None if useful is None else float(useful),
-                        page.replay_url,
-                    ),
-                )
-                page_id = int(cursor.lastrowid or 0)
-                self._insert_links(conn, page_id, outlinks, "outlink")
-                self._insert_links(conn, page_id, blogroll, "blogroll")
-                conn.execute("COMMIT")
+                    )
+                    if upgrade:
+                        assert existing is not None
+                        page_id = int(existing["id"])
+                        conn.execute(
+                            "UPDATE pages SET url = ?, url_key = ?, host = ?, "
+                            "title = coalesce(?, title), text = ?, capture_ts = ?, dateline = ?, "
+                            "date_basis = ?, digest = ?, source = ?, warc_path = ?, "
+                            "warc_offset = ?, question = coalesce(question, ?), "
+                            "origin_replay_url = coalesce(?, origin_replay_url) WHERE id = ?",
+                            (*values, page.replay_url, page_id),
+                        )
+                        # The text-only row's own address and time stay on record.
+                        self._record_sighting(
+                            conn, {"id": page_id, "url_key": key, "capture_ts": capture},
+                            existing["url"], existing["url_key"], existing["capture_ts"],
+                            existing["source"], existing["origin_replay_url"], None, added_at,
+                        )  # fmt: skip
+                    else:
+                        cursor = conn.execute(
+                            "INSERT INTO pages(url, url_key, host, title, text, capture_ts, "
+                            "dateline, date_basis, digest, source, warc_path, warc_offset, "
+                            "question, added_at, depth, seeded, useful, origin_replay_url) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                            (*values, added_at, depth_value, useful_value, page.replay_url),
+                        )
+                        page_id = int(cursor.lastrowid or 0)
+                    self._insert_links(conn, page_id, outlinks, "outlink")
+                    self._insert_links(conn, page_id, blogroll, "blogroll")
+                    result = (page_id, True)
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                # Cut the day file back while BEGIN IMMEDIATE still holds the write
+                # lock: after ROLLBACK another process could append behind us.
                 if appended is not None:
                     self._undo_append(appended)
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
-        return page_id, True
+            self._commit(conn, appended)
+        return result
+
+    def _commit(self, conn: sqlite3.Connection, appended: _Append | None) -> None:
+        """COMMIT; the append is undone only when the commit certainly did not happen.
+
+        An exception that arrives after COMMIT returned (a KeyboardInterrupt
+        delivered between bytecodes) leaves a committed row, whose WARC record
+        must stay.
+        """
+        try:
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:  # the COMMIT itself failed: nothing was committed
+                if appended is not None:
+                    self._undo_append(appended)
+                conn.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def _record_sighting(
+        conn: sqlite3.Connection,
+        existing: Mapping[str, Any] | sqlite3.Row,
+        url: str,
+        key: str,
+        capture: str | None,
+        source: str,
+        replay_url: str | None,
+        question: str | None,
+        added_at: str | None,
+    ) -> None:
+        """Note that a stored payload was also seen at ``url`` and ``capture``."""
+        if not key or (key == existing["url_key"] and capture == existing["capture_ts"]):
+            return  # the row's own capture
+        conn.execute(
+            "INSERT OR IGNORE INTO captures(page_id, url, url_key, capture_ts, source, "
+            "origin_replay_url, question, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(existing["id"]), url, key, capture, source, replay_url, question, added_at),
+        )
 
     def _insert_links(
         self, conn: sqlite3.Connection, page_id: int, urls: Iterable[str], kind: str
@@ -589,8 +843,25 @@ class Store:
                 "INSERT OR IGNORE INTO links(page_id, url, kind) VALUES (?, ?, ?)", rows
             )
 
+    def _committed_end(self, conn: sqlite3.Connection, rel: str, path: Path) -> int | None:
+        """The committed length of a day file, or None for a file with nothing committed."""
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (_WARC_END_KEY + rel,)
+        ).fetchone()
+        if row is not None:
+            try:
+                return int(json.loads(row["value"]))
+            except (TypeError, ValueError):
+                pass
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        return _last_good_end(path) if size else None
+
     def _append_warc(
         self,
+        conn: sqlite3.Connection,
         *,
         page: Page,
         raw: bytes,
@@ -603,13 +874,23 @@ class Store:
         """Append one response record (its own gzip member) to today's day file for the source.
 
         Must run inside the write transaction: that lock is what keeps two
-        processes from appending to the same file at once.
+        processes from appending to the same file at once. The file is first
+        cut back to its committed length (kept in ``meta`` in the same
+        transaction), so a record torn by a crash or a kill, or written but
+        never committed, never sits between two good ones.
         """
         rel = PurePosixPath(
             page.source, f"{now.year:04d}", f"{now.month:02d}", f"{now.day:02d}.warc.gz"
         )
         path = self.cfg.warc_root.joinpath(*rel.parts)
         path.parent.mkdir(parents=True, exist_ok=True)
+        committed = self._committed_end(conn, str(rel), path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if size > (committed or 0):
+            os.truncate(path, committed or 0)
 
         buffer = BytesIO()
         writer = WARCWriter(buffer, gzip=True)
@@ -664,6 +945,10 @@ class Store:
                 handle.close()
                 self._undo_append(appended)
                 raise
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (_WARC_END_KEY + str(rel), json.dumps(start + len(buffer.getvalue()))),
+        )
         return appended
 
     @staticmethod
@@ -675,24 +960,26 @@ class Store:
             else:
                 os.truncate(appended.path, appended.start)
         except OSError:
-            pass  # the record stays as an orphan; the database never points at it
+            pass  # the next append cuts it back to the committed length
 
     def read_warc_record(
         self, warc_path: str | os.PathLike[str], warc_offset: int
     ) -> dict[str, Any]:
         """The record at ``warc_offset`` of ``warc_path`` (see ``read_warc_record_at``).
 
-        A relative ``warc_path`` (as stored in ``pages``) is resolved against
+        A relative ``warc_path`` (as stored in ``pages``) is joined to
         ``cfg.warc_root`` and may not leave it; an absolute path is read as is.
+        The check is on the path as written, not on where links lead, so a
+        source folder that is a symlink (or a junction) to another disk works.
         """
         candidate = Path(warc_path)
         if candidate.is_absolute():
             path = candidate
         else:
-            root = self.cfg.warc_root.resolve()
-            path = (root / PurePosixPath(str(warc_path).replace("\\", "/"))).resolve()
-            if not path.is_relative_to(root):
+            rel = PurePosixPath(str(warc_path).replace("\\", "/"))
+            if rel.is_absolute() or any(part == ".." or ":" in part for part in rel.parts):
                 raise ValueError(f"WARC path leaves the WARC root: {warc_path}")
+            path = self.cfg.warc_root.joinpath(*rel.parts)
         return read_warc_record_at(path, int(warc_offset))
 
     def locate(self, digest: str | None) -> dict[str, Any] | None:
@@ -737,8 +1024,10 @@ class Store:
         """Full-text search over title and text: any word may match, best (BM25) first.
 
         Each Page carries a ``snippet`` and a ``relevance`` (higher is better).
-        The window applies to the effective date, the dateline else the capture
-        time; both ends are inclusive and a date-only ``date_to`` covers the
+        The window applies to the effective date: the dateline, else the
+        earliest known capture of the page's bytes (its own, or an earlier
+        sighting of the same payload, which is then the capture the Page
+        reports). Both ends are inclusive and a date-only ``date_to`` covers the
         whole day. With a window, pages with no date are left out; an
         unreadable bound matches nothing. Any query text is safe (see ``fts_query``).
         """
@@ -766,10 +1055,18 @@ class Store:
         sql += " ORDER BY score, p.id LIMIT ?"
         params.append(min(int(limit), 1000))
         rows = self._query(sql, params)
+        sightings = self._sightings(int(row["id"]) for row in rows)
         out: list[Page] = []
         for row in rows:
             snippet = (row["snip"] or "").strip() or (row["head"] or "").strip() or None
-            out.append(self._page(row, snippet=snippet, relevance=-float(row["score"])))
+            out.append(
+                self._page(
+                    row,
+                    snippet=snippet,
+                    relevance=-float(row["score"]),
+                    sighting=_earliest(row, sightings.get(int(row["id"]), [])),
+                )
+            )
         return out
 
     def links_for(self, page_id: int, kind: str | None = None) -> list[str]:
@@ -803,17 +1100,36 @@ class Store:
         with self._tx() as conn:
             conn.execute("UPDATE pages SET seeded = 1 WHERE id = ?", (page_id,))
 
+    def record_fetch(self, host: str, fetches: int = 1, day: object = None) -> None:
+        """Count fetch attempts of ``host`` (a host or a URL) for a UTC day (today by default).
+
+        The fetch path calls this for every attempt, live or archived, whatever
+        came of it (stored, a duplicate, a failure), so ``per_host_daily_cap``
+        sees every request a host was sent.
+        """
+        if fetches < 0:
+            raise ValueError("record_fetch: fetches must not be negative")
+        name = host_of(host)
+        if not name or not fetches:
+            return
+        key = _day_text(day, self._now())
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO host_fetches(day, host, fetches) VALUES (?, ?, ?) "
+                "ON CONFLICT(day, host) DO UPDATE SET fetches = fetches + excluded.fetches",
+                (key, name, int(fetches)),
+            )
+
     def host_fetches_today(self, host: str) -> int:
-        """How many pages of ``host`` (a host or a URL) were stored today, by UTC day."""
+        """Fetch attempts of ``host`` (a host or a URL) recorded today, by UTC day."""
         name = host_of(host)
         if not name:
             return 0
-        start = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
         rows = self._query(
-            "SELECT COUNT(*) AS n FROM pages WHERE host = ? AND added_at >= ? AND added_at < ?",
-            (name, to_iso(start), to_iso(start + timedelta(days=1))),
+            "SELECT fetches FROM host_fetches WHERE day = ? AND host = ?",
+            (_day_text(None, self._now()), name),
         )
-        return int(rows[0]["n"])
+        return int(rows[0]["fetches"]) if rows else 0
 
     # ----------------------------------------------------------------- cache
 
@@ -826,7 +1142,9 @@ class Store:
         if not rows:
             return None
         age = self._clock() - float(rows[0]["fetched_at"])
-        if age > float(ttl_days) * 86400.0:
+        # A row stamped in the future (the clock was stepped back since) is not
+        # fresh for ever: beyond a minute of skew it counts as expired.
+        if age < -_CACHE_CLOCK_SKEW or age > float(ttl_days) * 86400.0:
             return None
         return json.loads(rows[0]["json"])
 
@@ -975,12 +1293,7 @@ class Store:
             hosts = int(self._query("SELECT COUNT(DISTINCT host) AS n FROM pages")[0]["n"])
             cache_rows = int(self._query("SELECT COUNT(*) AS n FROM cdx_cache")[0]["n"])
             queue = self.queue_counts()
-        warc_bytes = 0
-        for path in self.cfg.warc_root.rglob("*.warc.gz"):
-            try:
-                warc_bytes += path.stat().st_size
-            except OSError:
-                continue
+        warc_bytes = _warc_bytes(self.cfg.warc_root)
         db_bytes = 0
         for suffix in ("", "-wal"):
             try:

@@ -16,6 +16,8 @@ classifiers = [
 # Lower bounds are conservative floors; the suite is run against the newer versions in the dev venv.
 dependencies = [
     "httpx>=0.28",
+    "idna>=3.0",
+    "lxml>=5.0",
     "warcio>=1.7",
     "trafilatura>=2.0",
     "htmldate>=1.9",

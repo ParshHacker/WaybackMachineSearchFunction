@@ -44,12 +44,23 @@ __all__ = [
     "DEFAULT_DENY_HOSTS",
     "DEFAULT_SHALLOW_PATTERNS",
     "ENV_PREFIX",
+    "MAX_CDX_PER_MINUTE",
+    "MAX_PER_ANSWER_CAP",
+    "MAX_TOOL_FETCH_PER_SECOND",
+    "MAX_WORKER_FETCH_PER_SECOND",
     "Config",
     "load_config",
 ]
 
 ENV_PREFIX = "PASTSEARCH_"
 CONFIG_ENV = "PASTSEARCH_CONFIG"
+
+# The Archive's pace (brief section 5) is a ceiling, not a suggestion: a
+# configuration may go slower, never faster. net.py uses the same numbers.
+MAX_CDX_PER_MINUTE = 24.0
+MAX_TOOL_FETCH_PER_SECOND = 2.0
+MAX_WORKER_FETCH_PER_SECOND = 1.0
+MAX_PER_ANSWER_CAP = 6
 
 # The User-Agent must carry a way to reach the operator (brief section 5). Until
 # the operator supplies one, this reserved, undeliverable address stands in.
@@ -223,6 +234,19 @@ class Config:
         for name in not_negative:
             if getattr(self, name) < 0:
                 problems.append(f"{name} must not be negative")
+        ceilings = (
+            ("cdx_per_minute", MAX_CDX_PER_MINUTE),
+            ("tool_fetch_per_second", MAX_TOOL_FETCH_PER_SECOND),
+            ("worker_fetch_per_second", MAX_WORKER_FETCH_PER_SECOND),
+            ("per_answer_cap", MAX_PER_ANSWER_CAP),
+        )
+        for name, ceiling in ceilings:
+            if getattr(self, name) > ceiling:
+                problems.append(
+                    f"{name} must not exceed {ceiling:g}, the Internet Archive's limit (brief §5)"
+                )
+        if self.worker_fetch_per_second > self.tool_fetch_per_second:
+            problems.append("worker_fetch_per_second must not exceed tool_fetch_per_second")
         if not 0.0 <= self.useful_threshold <= 1.0:
             problems.append("useful_threshold must be between 0 and 1")
         if not self.pywb_collection:

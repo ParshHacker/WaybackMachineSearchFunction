@@ -15,7 +15,8 @@ URLs
     ``host_of`` gives the host a page "speaks as" (lower-case, no port, no
     leading ``www.``); ``url_key`` gives a SURT-ish key under which
     ``http://www.Example.com/Path/`` and ``https://example.com/path`` are the
-    same page.
+    same page. ``unwrap_archive_url`` turns an archive's replay link back into
+    the address it replays.
 """
 
 from __future__ import annotations
@@ -27,8 +28,12 @@ import hashlib
 import re
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
+
+import idna
 
 __all__ = [
+    "ARCHIVE_HOSTS",
     "DateLike",
     "end_of_day",
     "host_matches",
@@ -41,6 +46,7 @@ __all__ = [
     "to_iso",
     "to_ts14",
     "to_ymd",
+    "unwrap_archive_url",
     "url_key",
 ]
 
@@ -401,10 +407,16 @@ def _clean_host(host: str) -> str:
     if not host:
         return ""
     if not host.isascii():
+        # IDNA 2008 with UTS #46 mapping, as browsers and the Wayback do: "faß.de"
+        # is xn--fa-hia.de, not "fass.de" (the stdlib codec is IDNA 2003, which
+        # maps the sharp s to "ss" and so merges two different domains).
         try:
-            host = host.encode("idna").decode("ascii")
-        except UnicodeError:
-            return ""
+            host = idna.encode(host, uts46=True, transitional=False).decode("ascii")
+        except (idna.IDNAError, UnicodeError, ValueError):
+            try:
+                host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                return ""
     return host if _HOST_OK_RE.match(host) else ""
 
 
@@ -493,13 +505,32 @@ def _key_part(text: str) -> str:
     return _escape_unsafe(_unescape_unreserved(text)).lower()
 
 
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 section 5.2.4 for an absolute path: ``/a/./b/../c`` is ``/a/c``."""
+    if "." not in path:
+        return path
+    segments = path.split("/")
+    out: list[str] = []
+    last = len(segments) - 1
+    for i, segment in enumerate(segments):
+        if segment in (".", ".."):
+            if segment == ".." and len(out) > 1:
+                out.pop()  # never the empty segment before the leading "/"
+            if i == last:
+                out.append("")  # "/a/b/.." names the folder "/a/"
+            continue
+        out.append(segment)
+    return "/".join(out)
+
+
 def url_key(url: str) -> str:
     """A SURT-ish key for a URL, e.g. ``com,example)/path?query``; '' when there is no host.
 
     Two addresses of the same page get the same key: the scheme, a leading
     ``www.``, the default ports, letter case, a trailing slash, the fragment,
     the order of the query parameters, needless percent-escapes (``%7E`` for
-    ``~``) and missing ones (a bare space or non-ASCII letter) are all ignored.
+    ``~``) and missing ones (a bare space or non-ASCII letter) are all ignored,
+    and dot segments are removed (``/a/../b`` is ``/b``, RFC 3986 5.2.4).
     The host labels are reversed, as in the Wayback Machine's own ``urlkey``,
     so keys of one site sort together.
     """
@@ -517,7 +548,7 @@ def url_key(url: str) -> str:
         surt += f":{port}"
 
     path, _, query = tail.partition("?")
-    path = _key_part(path) or "/"
+    path = _remove_dot_segments(_key_part(path)) or "/"
     if len(path) > 1:
         path = path.rstrip("/") or "/"
     params = sorted(_key_part(part) for part in query.split("&") if part)
@@ -585,6 +616,46 @@ def host_matches(host: str, patterns: Iterable[str]) -> bool:
             if plain and (name == plain or name.endswith("." + plain)):
                 return True
     return False
+
+
+# Hosts of the web archives whose replay links pages may carry. A link that still
+# points at one of them after unwrapping is the archive's own page, not a site.
+ARCHIVE_HOSTS: tuple[str, ...] = ("archive.org", "arquivo.pt")
+
+# A replay path: /web/<ts><flags>/<url> (Wayback), /wayback/<ts>/<url> (Arquivo.pt),
+# /noFrame/replay/<ts><flags>/<url> (Arquivo.pt), /<collection>/<ts><flags>/<url>
+# (pywb and other OpenWayback-style archives). The replayed URL must carry its scheme.
+_REPLAY_PATH_RE = re.compile(
+    r"^/(?:noFrame/replay|[^/?#]+)/[0-9]{4,14}[a-z_]*/+(?P<url>https?:/+.*)$", re.IGNORECASE
+)
+_SCHEME_SLASHES_RE = re.compile(r"^(https?):/+", re.IGNORECASE)
+
+
+def unwrap_archive_url(url: str) -> str:
+    """The original address inside an archive replay link; any other URL comes back unchanged.
+
+    ``https://web.archive.org/web/20090101000000id_/http://example.com/a?b=1``
+    and ``http://blog.example.com/web/20090101000000/http://example.com/a?b=1``
+    (a rewritten relative link resolved against the page) both give
+    ``http://example.com/a?b=1``. Arquivo.pt, pywb and OpenWayback replay paths
+    are understood too, and a replay of a replay is unwrapped all the way.
+    """
+    if not isinstance(url, str):
+        return url
+    current = url
+    for _ in range(4):
+        try:
+            parts = urlsplit(current)
+        except ValueError:
+            return current
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            return current
+        rest = current.split(parts.netloc, 1)[1]
+        match = _REPLAY_PATH_RE.match(rest)
+        if match is None:
+            return current
+        current = _SCHEME_SLASHES_RE.sub(lambda m: m.group(1).lower() + "://", match["url"], 1)
+    return current
 
 
 # -------------------------------------------------------------------------- digests
