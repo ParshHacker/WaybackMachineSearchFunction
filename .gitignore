@@ -1,0 +1,45 @@
+# Python and tooling
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Local settings and secrets
+.env
+.env.*
+
+# Data: stores, caches, archives. These never belong in the repository.
+/data/
+/archive/
+/warc/
+/corpus/
+/pastsearch-data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.warc
+*.warc.gz
+*.arc
+*.arc.gz
+
+# ...except the small fixtures the offline tests read.
+!tests/fixtures/**/*.warc
+!tests/fixtures/**/*.warc.gz
+!tests/fixtures/**/*.arc
+!tests/fixtures/**/*.arc.gz
+!tests/fixtures/**/*.parquet

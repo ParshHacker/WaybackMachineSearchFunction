@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pastsearch"
+dynamic = ["version"]
+description = "Ask the past by topic: a discovery layer over the Wayback Machine, with a local WARC and full-text store."
+requires-python = ">=3.12"
+keywords = ["wayback machine", "web archive", "warc", "search", "mcp"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+]
+# Lower bounds are conservative floors; the suite is run against the newer versions in the dev venv.
+dependencies = [
+    "httpx>=0.28",
+    "warcio>=1.7",
+    "trafilatura>=2.0",
+    "htmldate>=1.9",
+    "duckdb>=1.1",
+    "pyyaml>=6.0",
+    "fastmcp>=4.2",
+    "wayback>=0.5.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.17",
+]
+
+[project.scripts]
+pastsearch = "pastsearch.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "pastsearch.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["pastsearch", "pastsearch.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+# trafilatura imports urllib3's SOCKS support, which warns when PySocks is absent;
+# pastsearch never uses a SOCKS proxy.
+filterwarnings = [
+    "ignore:SOCKS support in urllib3:urllib3.exceptions.DependencyWarning",
+]
