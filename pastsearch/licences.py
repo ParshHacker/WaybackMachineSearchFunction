@@ -89,12 +89,16 @@ LICENCE_REASON = "licence"
 IDENTIFIER_KEYS: frozenset[str] = frozenset(
     {
         "user",
+        "users",
         "user_id",
+        "user_ids",
         "username",
         "user_url",
         "user_hash",
         "author",
+        "authors",
         "author_id",
+        "author_ids",
         "author_name",
         "author_email",
         "author_url",
@@ -103,6 +107,12 @@ IDENTIFIER_KEYS: frozenset[str] = frozenset(
         "poster",
         "posted_by",
         "created_by",
+        "creator",
+        "creator_id",
+        "dc:creator",
+        "owner",
+        "owner_id",
+        "owner_name",
         "email",
         "email_address",
         "e_mail",
@@ -121,6 +131,11 @@ IDENTIFIER_KEYS: frozenset[str] = frozenset(
         "display_name",
         "real_name",
         "full_name",
+        "first_name",
+        "last_name",
+        "given_name",
+        "family_name",
+        "surname",
         "login",
         "account",
         "account_id",
@@ -133,6 +148,13 @@ IDENTIFIER_KEYS: frozenset[str] = frozenset(
         "cookie",
     }
 )
+
+# A list item that names a person by value: Algolia's HN "_tags" carry "author_<username>".
+_AUTHOR_TAG_RE = re.compile(r"author_", re.IGNORECASE)
+
+# Fields only the Delicious lane fills in (Page.n_users, a bookmark as evidence):
+# a row carrying one holds Delicious data, whatever lane or source it names.
+_BOOKMARK_SOURCE = "delicious"
 
 _TOP_FIELDS = frozenset({"schema_version", "about", "sources"})
 _SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -323,21 +345,38 @@ def _field(row: object, name: str) -> object:
 
 
 def _row_sources(row: object) -> list[str] | None:
-    """The row's source followed by every lane that found it; None when any is missing or odd."""
-    source = _field(row, "source")
+    """Every source id a row carries; None when any is missing or odd.
+
+    That is the row's source, every lane in its ``lanes``, the lane named in
+    its ``lane`` (a ``models.Hit`` or ``Hit.to_dict()``), and ``delicious``
+    when it holds a field only Delicious fills in (``n_users``, or an
+    ``evidence_basis`` of ``bookmark``). A Hit object is read through its
+    ``page``, which holds the source and lanes.
+    """
+    page = None if isinstance(row, Mapping) else getattr(row, "page", None)
+    holder = row if page is None else page
+    source = _field(holder, "source")
     if source is None:
-        source = _field(row, "source_id")
+        source = _field(holder, "source_id")
     if not isinstance(source, str) or not source:
         return None
-    lanes = _field(row, "lanes")
-    if lanes is None:
-        return [source]
-    if isinstance(lanes, (str, bytes)) or not isinstance(lanes, Iterable):
-        return None
-    names = list(lanes)
-    if not all(isinstance(name, str) and name for name in names):
-        return None
-    return [source, *names]
+    names = [source]
+    lanes = _field(holder, "lanes")
+    if lanes is not None:
+        if isinstance(lanes, (str, bytes)) or not isinstance(lanes, Iterable):
+            return None
+        found = list(lanes)
+        if not all(isinstance(name, str) and name for name in found):
+            return None
+        names.extend(found)
+    lane = _field(row, "lane")
+    if lane is not None:
+        if not isinstance(lane, str) or not lane:
+            return None
+        names.append(lane)
+    if _field(holder, "n_users") is not None or _field(row, "evidence_basis") == "bookmark":
+        names.append(_BOOKMARK_SOURCE)
+    return names
 
 
 def gate[Row](rows: Iterable[Row], context: str, sources: Sources | None = None) -> list[Row]:
@@ -345,11 +384,15 @@ def gate[Row](rows: Iterable[Row], context: str, sources: Sources | None = None)
 
     ``context`` is ``"export"`` (needs a redistributable source),
     ``"serve_shared"`` (needs ``serve_shared: true``) or ``"serve_local"``
-    (everything passes). A row is a mapping or an object; its source is
-    ``source`` (else ``source_id``). In export and shared serving a row with a
-    missing or unknown source is dropped, and so is a merged row if any lane
-    named in its ``lanes`` is not allowed, because a merged row may carry
-    fields from every lane that found it (``n_users`` comes from Delicious).
+    (everything passes). A row is a mapping or an object (a ``Page``, a
+    ``models.Hit``, read through its ``page``); its source is ``source`` (else
+    ``source_id``). In export and shared serving a row with a missing or
+    unknown source is dropped, and so is a row if any lane named in its
+    ``lanes`` or its ``lane`` is not allowed, because a row may carry fields
+    from every lane that found it. A row holding a Delicious-only field
+    (``n_users``, or ``evidence_basis`` ``"bookmark"``) counts as a Delicious
+    row too. Lanes are named by their source id: a lane name that is not in
+    the manifest refuses the row.
     Rows are returned as they are, never copied or changed. An unknown
     context, or a single mapping or string passed as ``rows``, raises
     ``ValueError``.
@@ -380,7 +423,11 @@ def _scrub(value: object) -> object:
             if not (isinstance(key, str) and _norm_key(key) in _IDENTIFIER_NORMS)
         }
     if isinstance(value, (list, tuple)):
-        return [_scrub(item) for item in value]
+        return [
+            _scrub(item)
+            for item in value
+            if not (isinstance(item, str) and _AUTHOR_TAG_RE.match(item))
+        ]
     return value
 
 
@@ -389,8 +436,12 @@ def scrub_identifiers(row: Mapping[str, Any] | object) -> dict[Any, Any]:
 
     A key is dropped when, ignoring case and punctuation, it is one of
     ``IDENTIFIER_KEYS`` (``user_id``, ``username``, ``author``, ``email``,
-    ``ip``, ...). Nested mappings are scrubbed too, and lists and tuples inside
-    become lists of scrubbed items. Everything else is kept as it is. ``row``
+    ``ip``, ``owner``, ``dc:creator``, ...). Nested mappings are scrubbed too,
+    and lists and tuples inside become lists of scrubbed items, without the
+    text items that name a person by value (``author_<name>``, as in
+    Algolia's HN ``_tags``). Everything else is kept as it is; a bare
+    ``name`` key is kept, because it names sites and tags as often as people.
+    ``row``
     is a mapping or a dataclass instance (read with ``dataclasses.asdict``);
     the input is never changed. Anything else raises ``ValueError``.
     """

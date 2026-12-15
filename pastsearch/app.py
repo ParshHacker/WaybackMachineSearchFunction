@@ -15,7 +15,10 @@ route sees the same ones:
 ``exclusions``
     The ``ExclusionLedger`` at ``cfg.ledger_path`` (invariant 4). Its feed key
     comes from ``PASTSEARCH_LEDGER_KEY`` when that is set, and from nowhere
-    else. The file is created on first use.
+    else. The file is created on first use. The most entries it was ever
+    seen to hold is kept in the store's ``meta`` (``LEDGER_FLOOR_KEY``); a
+    ledger file holding fewer (deleted, emptied, an older copy) makes every
+    ledger call raise ``RuntimeError`` rather than exclude nothing.
 ``sources``
     The licence manifest (invariant 5), read and validated once from
     ``cfg.sources_path`` (None: the one packaged with pastsearch) and frozen,
@@ -51,12 +54,24 @@ from pastsearch.licences import load_sources
 from pastsearch.net import ArchiveLock, Net
 from pastsearch.store import Store
 
-__all__ = ["ARCHIVE_LOCK_NAME", "App"]
+__all__ = ["ARCHIVE_LOCK_NAME", "LEDGER_FLOOR_KEY", "App"]
 
 log = logging.getLogger("pastsearch")
 
 # The file under data_root whose lock marks the one process sending Wayback traffic.
 ARCHIVE_LOCK_NAME = "archive.lock"
+
+# The store's meta key holding the most entries the exclusion ledger was ever seen to hold.
+LEDGER_FLOOR_KEY = "ledger_entries"
+
+
+def _ledger_floor(store: Store) -> int:
+    """The ledger entry count recorded in the store (0 when none, or when it is not a count)."""
+    value = store.meta_get(LEDGER_FLOOR_KEY, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        log.warning("pastsearch: the store's record of the exclusion ledger size is unreadable")
+        return 0
+    return value
 
 
 def _frozen_sources(sources: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Mapping[str, Any]]:
@@ -102,8 +117,15 @@ class App:
         try:
             self.store = Store(self.cfg, clock=wall_clock)
             opened.append(self.store.close)
+            store = self.store
+            # The ledger's entry count is kept in the store too: a ledger.db that
+            # was deleted or emptied then refuses to open instead of excluding nothing.
             self.exclusions = ExclusionLedger(
-                self.cfg.ledger_path, hmac_key=hmac_key_from_env(), clock=wall_clock
+                self.cfg.ledger_path,
+                hmac_key=hmac_key_from_env(),
+                clock=wall_clock,
+                min_entries=_ledger_floor(store),
+                on_count=lambda count: store.meta_max(LEDGER_FLOOR_KEY, count),
             )
             opened.append(self.exclusions.close)
             # One process at a time sends to the Archive (brief §5); see ArchiveLock.

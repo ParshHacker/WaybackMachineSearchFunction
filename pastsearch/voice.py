@@ -21,12 +21,16 @@ they are shown.
 section 2, invariant 6): a personal voice whose author took the page down is
 hidden in shared mode, and in local mode too unless the operator asked to see
 such pages as pointers. A host that shut down (GeoCities in 2009) is not a
-withdrawal: the author did not take anything back.
+withdrawal: the author did not take anything back, so a withdrawal inferred
+only from the page being gone does not count on a closed host. A withdrawal
+the author made (or the operator recorded) still counts when the host later
+closed.
 
 What this module must never do: touch the network or the disk (it is pure
 string work), guess a kind from weak signals such as a top-level domain or a
-word in the host name, treat a closed host as a withdrawal, or let any
-setting show a withdrawn personal voice in shared mode.
+word in the host name, treat a closed host as a withdrawal, let a closed host
+cancel a withdrawal that was not inferred from absence, or let any setting
+show a withdrawn personal voice in shared mode.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ __all__ = [
     "VISIBILITIES",
     "VOICE_KEY_VERSION",
     "VOICE_KINDS",
+    "WITHDRAWAL_SOURCES",
     "WITHDRAWN_REASON",
     "PlatformRule",
     "visibility",
@@ -62,6 +67,10 @@ VOICE_KEY_VERSION = "pastsearch-voice/1"
 VOICE_KINDS: tuple[str, ...] = ("personal", "organisation", "media", "unknown")
 VISIBILITIES: tuple[str, ...] = ("visible", "pointer_only", "hidden")
 WITHDRAWN_REASON = "withdrawn: the author took this page down"
+# How a withdrawal is known: "explicit" (the author asked, the page says so, the
+# operator recorded it) or "inferred" (only from the page being gone). Only an
+# inferred one gives way to a closed host.
+WITHDRAWAL_SOURCES: tuple[str, ...] = ("explicit", "inferred")
 
 # How a platform names its member, read from the host and the path's folders:
 #   "journal"      LiveJournal-style: NAME.HOST, users.HOST/NAME, HOST/users/NAME,
@@ -429,7 +438,9 @@ def visibility(
     """What may be shown of a record: ``(visibility, reason)``, visibility one of ``VISIBILITIES``.
 
     ``record`` is a mapping. ``withdrawn=True`` means the author took the
-    page down; ``closed=True`` means the host shut down. The voice's kind is
+    page down; ``withdrawal_source`` says how that is known, one of
+    ``WITHDRAWAL_SOURCES`` (``"explicit"`` when missing or None: a doubt
+    hides). ``closed=True`` means the host shut down. The voice's kind is
     ``record["voice_kind"]`` when present, else ``voice_kind(record["url"],
     record.get("card"))``, else ``"unknown"``.
 
@@ -437,8 +448,12 @@ def visibility(
     - In ``"local"`` mode it is ``"hidden"`` too, unless
       ``settings["show_withdrawn_pointers"]`` is True; then it is
       ``"pointer_only"`` (the address and dates, no quote or copy).
-    - A closed host is never treated as withdrawn, whatever ``withdrawn``
-      says, and a withdrawn voice of any other kind is not hidden.
+    - A closed host is never a withdrawal by itself: ``closed=True`` without
+      ``withdrawn`` is visible, and a withdrawal inferred from absence
+      (``withdrawal_source="inferred"``) does not count on a closed host,
+      because every page of a closed host is gone. An explicit withdrawal
+      counts whether or not the host later closed.
+    - A withdrawn voice of any other kind is not hidden.
     - Everything else is ``"visible"``.
 
     ``reason`` is ``WITHDRAWN_REASON`` for ``"hidden"`` and
@@ -446,8 +461,9 @@ def visibility(
 
     Raises ``ValueError`` for a record or settings that are not mappings, a
     mode outside ``config.MODES``, a ``withdrawn`` or ``closed`` that is not a
-    boolean (or 0/1), a ``show_withdrawn_pointers`` that is not a boolean, a
-    ``voice_kind`` outside ``VOICE_KINDS``, or a URL ``voice_key`` refuses.
+    boolean (or 0/1), a ``withdrawal_source`` outside ``WITHDRAWAL_SOURCES``,
+    a ``show_withdrawn_pointers`` that is not a boolean, a ``voice_kind``
+    outside ``VOICE_KINDS``, or a URL ``voice_key`` refuses.
     """
     if not isinstance(record, Mapping):
         raise ValueError(f"record must be a mapping, got {type(record).__name__}")
@@ -467,7 +483,14 @@ def visibility(
         raise ValueError(f"voice_kind must be one of {', '.join(VOICE_KINDS)}, got {kind!r}")
     withdrawn = _flag(record, "withdrawn")
     closed = _flag(record, "closed")
-    if not withdrawn or closed:
+    source = record.get("withdrawal_source")
+    if source is None:
+        source = "explicit"
+    if source not in WITHDRAWAL_SOURCES:
+        raise ValueError(
+            f"withdrawal_source must be one of {', '.join(WITHDRAWAL_SOURCES)}, got {source!r}"
+        )
+    if not withdrawn or (closed and source == "inferred"):
         return "visible", ""
     if kind is None:
         url = record.get("url")

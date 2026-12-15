@@ -7,6 +7,7 @@ warcio, and a classic ARC v1 file written by hand), so nothing is downloaded.
 from __future__ import annotations
 
 import gzip
+import os
 import shutil
 from collections.abc import Iterator
 from dataclasses import replace
@@ -405,7 +406,8 @@ def test_purging_an_indexed_page_leaves_the_external_file_alone(
     )  # fmt: skip
     counts = ext_store.purge(lambda url, capture_ts: url == CC_URL)
     # The record is in the operator's collection, not in a day file of ours.
-    assert counts == {"pages": 1, "captures": 0, "links": 0, "warc_records_orphaned": 0}
+    assert counts == {"pages": 1, "captures": 0, "links": 0, "warc_records_orphaned": 0,
+                      "queue": 0, "cache_rows": 0}  # fmt: skip
     assert ext_store.search_fts("okapi") == [] and not ext_store.has_digest(sha1_b32(CC_HTML))
     assert ext_store.stats()["external_pages"] == 0
     assert warc.read_bytes() == original
@@ -424,3 +426,50 @@ def test_an_external_record_keeps_the_archive_link_when_pywb_is_set(
         )  # fmt: skip
         # pywb indexes the store's own day files only, so it cannot replay this record.
         assert store.get_page(page_id).replay_url == origin  # type: ignore[union-attr]
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+def test_a_root_taken_out_of_the_configuration_names_no_folder(
+    ext_cfg: Config, clock: FakeClock, bulk: Path
+) -> None:
+    from pastsearch import envelope
+
+    offsets = write_warc(bulk / "a.warc.gz", [(CC_URL, "2009-05-21T09:30:00Z", CC_HTML)])
+    with Store(ext_cfg, clock=clock) as store:
+        root_id = store.register_warc_root(bulk)
+        store.add_indexed_page(page(CC_URL, "2009-05-21T09:30:00Z"), "An okapi.",
+                               root_id=root_id, rel_path="a.warc.gz", offset=offsets[0])  # fmt: skip
+    with Store(replace(ext_cfg, external_warc_roots=[]), clock=clock) as store:
+        for where, offset in ((f"@{root_id}/a.warc.gz", offsets[0]), (f"@{root_id + 9}/a", 0)):
+            with pytest.raises(ValueError) as caught:
+                store.read_warc_record(where, offset)
+            assert str(bulk) not in str(caught.value)
+            err = envelope.from_exception(caught.value)["error"]
+            assert err["kind"] == "internal" and str(bulk) not in err["message"]
+
+
+def test_colons_in_file_names_are_refused_only_on_windows() -> None:
+    from pastsearch.store import _safe_rel
+
+    name = "2009/crawl-2009-01-01T12:00:00Z.warc.gz"
+    assert _safe_rel(name, windows=False).as_posix() == name
+    with pytest.raises(ValueError):
+        _safe_rel(name, windows=True)  # an alternate data stream on NTFS
+    for bad in ("C:a.warc.gz", "C:\\a.warc.gz", "c:/a.warc.gz", "../a.warc.gz", "/etc/a", ""):
+        for windows in (False, True):
+            with pytest.raises(ValueError):
+                _safe_rel(bad, windows=windows)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a colon cannot be part of a file name on Windows")
+def test_a_warc_file_with_a_colon_in_its_name_is_indexed_on_posix(
+    ext_store: Store, bulk: Path
+) -> None:
+    rel = "2009/crawl-2009-01-01T12:00:00Z.warc.gz"
+    offsets = write_warc(bulk / rel, [(CC_URL, "2009-05-21T09:30:00Z", CC_HTML)])
+    root_id = ext_store.register_warc_root(bulk)
+    ext_store.add_indexed_page(page(CC_URL, "2009-05-21T09:30:00Z"), "An okapi.",
+                               root_id=root_id, rel_path=rel, offset=offsets[0])  # fmt: skip
+    assert ext_store.read_warc_record(f"@{root_id}/{rel}", offsets[0])["body"] == CC_HTML

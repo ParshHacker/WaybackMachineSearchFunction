@@ -168,6 +168,38 @@ def test_app_holds_the_exclusion_ledger_and_the_licence_manifest(
         app.exclusions.is_excluded("http://example.com/")
 
 
+def test_a_ledger_file_that_lost_its_entries_refuses_to_serve(
+    cfg: Config, clock: FakeClock
+) -> None:
+    """A deleted or emptied ledger.db must not look like a new ledger that excludes nothing."""
+    app, _ = make_app(cfg, clock)
+    with app:
+        app.exclusions.add("http://example.com/private/", reason="personal_withdrawn")
+        app.exclusions.add("http://example.com/legal/", reason="legal")
+        assert app.exclusions.is_excluded("http://example.com/private/a")
+        assert app.store.meta_get(app_module.LEDGER_FLOOR_KEY) == 2
+    for file in cfg.ledger_path.parent.glob(cfg.ledger_path.name + "*"):
+        file.unlink()
+    cfg.ledger_path.write_bytes(b"")  # a copy cut short, a bad restore
+    app, _ = make_app(cfg, clock)
+    with app:
+        with pytest.raises(RuntimeError, match="fewer entries"):
+            app.exclusions.is_excluded("http://example.com/private/a")
+        with pytest.raises(RuntimeError, match="fewer entries"):
+            app.exclusions.filter([{"url": "http://example.com/other"}])
+    cfg.ledger_path.unlink()
+    app, _ = make_app(cfg, clock)  # deleted outright: the same
+    with app, pytest.raises(RuntimeError, match="fewer entries"):
+        app.exclusions.entries()
+
+
+def test_a_new_install_starts_with_an_empty_ledger(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        assert not app.exclusions.is_excluded("http://example.com/")
+        assert app.store.meta_get(app_module.LEDGER_FLOOR_KEY, 0) == 0
+
+
 def test_the_manifest_is_read_only(cfg: Config, clock: FakeClock) -> None:
     app, _ = make_app(cfg, clock)
     with app:

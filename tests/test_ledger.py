@@ -877,6 +877,8 @@ def test_end_to_end_with_the_real_canonicaliser_matcher_and_store(
             "captures": 1,  # the sighting under the excluded folder
             "links": 2,  # the private page's outlinks
             "warc_records_orphaned": 2,
+            "queue": 0,
+            "cache_rows": 0,
             "ledger_version": real.version(),
         }
 
@@ -921,3 +923,184 @@ def test_module_constants() -> None:
     )
     for name in ledger_module.__all__:
         assert hasattr(ledger_module, name), name
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+@pytest.mark.parametrize(
+    ("prefix", "url"),
+    [
+        ("com,example,www)/private", "http://www.example.com/private"),  # Heritrix keeps www
+        ("com,example,www,)/private/", "https://www.example.com/private/a"),
+        ("com,example,www2)/", "http://www2.example.com/x"),
+        ("com,example:80)/", "http://example.com/"),
+        ("com,example)/p?b=1&a=2", "http://example.com/p?b=1&a=2"),
+        ("com,example)/a//b", "http://example.com/a//b"),
+        ("COM,Example)/Folder/", "http://example.com/folder/page"),
+        ("com,example)", "http://example.com/any"),
+        ("192.0.2.1)/x", "http://192.0.2.1/x/y"),
+        ("com,example,blog,", "http://www.blog.example.com/"),
+    ],
+)
+def test_every_accepted_prefix_matches_the_url_it_was_written_for(
+    tmp_path: Path, clock: FakeClock, prefix: str, url: str
+) -> None:
+    with ExclusionLedger(tmp_path / "real.db", clock=clock) as real:
+        real.add(prefix)
+        stored = real.entries()[0].prefix
+        assert real.is_excluded(url), (prefix, stored)
+
+
+def test_a_surt_prefix_is_stored_in_the_canonical_form_of_the_keys(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with ExclusionLedger(tmp_path / "real.db", clock=clock) as real:
+        for prefix in ("com,example,www)/private", "com,example:80)/private/", "com,example)/p"):
+            real.add(prefix)
+        assert [e.prefix for e in real.entries()] == [
+            "com,example)/private",
+            "com,example)/private/",  # the trailing / as written: the matcher reads both alike
+            "com,example)/p",
+        ]
+        # A domain prefix ending in a www label would never match: every key drops it.
+        with pytest.raises(ValueError, match="www"):
+            real.add("com,example,www,")
+        # A host written with dots is not a SURT host (an IPv4 address is).
+        with pytest.raises(ValueError, match="dots"):
+            real.add("example.com)/private")
+        assert len(real.entries()) == 3
+        real.add("192.0.2.1)/x")
+        assert real.entries()[3].prefix == "192.0.2.1)/x"
+
+
+def test_a_vanished_capture_excludes_only_that_url(led: ExclusionLedger) -> None:
+    entry = led.observe_cdx("http://example.org/", 200, [], held=["20050101000000"])
+    assert isinstance(entry, int)
+    assert led.entries()[0].exact is True
+    assert led.is_excluded("http://example.org/", "2012-01-01")
+    assert led.is_excluded("https://www.example.org", "2012-01-01")  # the same key
+    assert not led.is_excluded("http://example.org/some/other/page.html", "20120101000000")
+    assert not led.is_excluded("http://example.org/?page=2")
+    page = led.observe_cdx("http://example.org/foo", 200, [], held=["20050101000000"])
+    assert led.is_excluded("http://example.org/foo")
+    assert not led.is_excluded("http://example.org/foo/bar")
+    assert not led.is_excluded("http://example.org/foo?x=1")
+    assert led.observe_cdx("http://example.org/foo", 200, [], held=["2005"]) == page
+    # A 403 still covers what lies under the URL, as an operator's prefix does.
+    led.observe_cdx("http://example.net/blocked", 403, [])
+    assert led.is_excluded("http://example.net/blocked/page")
+    assert [e.exact for e in led.entries()] == [True, True, False]
+
+
+def test_a_vanished_entry_is_exact_with_the_real_canonicaliser(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with ExclusionLedger(tmp_path / "real.db", clock=clock) as real:
+        real.observe_cdx("http://example.org/", 200, [], held=["20050101000000"])
+        assert real.is_excluded("http://www.example.org/")
+        assert not real.is_excluded("http://example.org/some/other/page.html")
+        assert real.filter([{"url": "http://example.org/a"}]) == [{"url": "http://example.org/a"}]
+
+
+def test_a_schema_1_ledger_is_upgraded_and_keeps_its_entries(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as raw:
+        raw.executescript(
+            "CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, prefix TEXT NOT NULL,"
+            " from_ts TEXT, to_ts TEXT, reason TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '',"
+            " added_at TEXT NOT NULL);"
+            "CREATE TABLE lifts (id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL,"
+            " reason TEXT NOT NULL, added_at TEXT NOT NULL);"
+            "INSERT INTO entries(prefix, reason, origin, added_at)"
+            " VALUES ('org,example)/', 'observed_vanished', 'observed:cdx', '2026-01-01T00:00:00Z');"
+            "PRAGMA user_version=1;"
+        )
+    with ExclusionLedger(path, clock=clock, key_fn=url_key, prefix_fn=boundary_match) as led:
+        (old,) = led.entries()
+        assert old.exact is False  # an old entry keeps the reach it had (fail closed)
+        assert led.is_excluded("http://example.org/any/page")
+        led.observe_cdx("http://example.net/", 200, [], held=["2005"])
+        assert led.entries()[1].exact is True
+    with closing(sqlite3.connect(path)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("when", ["2009", "200912", 2009, "2009-12"])
+def test_a_partly_known_capture_time_inside_a_range_is_covered(
+    led: ExclusionLedger, when: object
+) -> None:
+    led.add("com,example)/ranged", from_ts="2009-06-01", to_ts="2009-12-31")
+    assert led.is_excluded("http://example.com/ranged", when)  # type: ignore[arg-type]
+    assert led.filter([{"url": "http://example.com/ranged", "capture_ts": when}]) == []
+
+
+def test_a_partly_known_capture_time_outside_a_range_is_not_covered(led: ExclusionLedger) -> None:
+    led.add("com,example)/ranged", from_ts="2009-06-01", to_ts="2009-12-31")
+    assert not led.is_excluded("http://example.com/ranged", "2008")
+    assert not led.is_excluded("http://example.com/ranged", "2009-05")
+    assert not led.is_excluded("http://example.com/ranged", "2010")
+    assert led.is_excluded("http://example.com/ranged", "2009-06")
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://web.archive.org/web/2009/example.com/private/a",
+        "https://web.archive.org/web/20090101000000/example.com/private/a",
+        "http://web.archive.org/web/20090101000000id_/example.com/private/a",
+        "https://web.archive.org/web/20090101000000id_/www.example.com/private/a?x=1",
+    ],
+)
+def test_a_replay_link_without_a_scheme_is_checked_as_the_page_it_replays(
+    tmp_path: Path, clock: FakeClock, link: str
+) -> None:
+    with ExclusionLedger(tmp_path / "real.db", clock=clock) as real:
+        real.add("http://example.com/private/", reason="personal_withdrawn")
+        assert real.is_excluded(link)
+        assert real.filter([{"url": link}]) == []
+        real.add(link.replace("/private/a", "/other/b"))
+        assert real.entries()[1].prefix.startswith("com,example)/other/b")
+
+
+def test_a_ledger_with_fewer_entries_than_recorded_refuses_to_open(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    path = tmp_path / "ledger.db"
+    counts: list[int] = []
+    with ExclusionLedger(path, clock=clock, on_count=counts.append) as led:
+        led.add("http://example.com/private/", reason="personal_withdrawn")
+        led.add("http://example.com/also/", reason="legal")
+        assert led.is_excluded("http://example.com/private/a")
+    assert counts and counts[-1] == 2
+    for file in tmp_path.glob("ledger.db*"):
+        file.unlink()
+    path.write_bytes(b"")  # a copy cut short, a bad restore
+    with ExclusionLedger(path, clock=clock, min_entries=2) as empty:
+        with pytest.raises(RuntimeError, match="fewer"):
+            empty.is_excluded("http://example.com/private/a")
+    with ExclusionLedger(tmp_path / "new.db", clock=clock, min_entries=0) as fresh:
+        assert not fresh.is_excluded("http://example.com/private/a")  # a new install is fine
+    for bad in (-1, 1.5, True, "2"):
+        with pytest.raises(ValueError, match="min_entries"):
+            ExclusionLedger(tmp_path / "x.db", min_entries=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="on_count"):
+        ExclusionLedger(tmp_path / "x.db", on_count="yes")  # type: ignore[arg-type]
+
+
+def test_the_ledger_freshness_feeds_the_coverage_record(led: ExclusionLedger) -> None:
+    from pastsearch.coverage import Coverage, render_coverage
+
+    led.add("com,example)/private", reason="personal_withdrawn", origin="operator:cli")
+    led.observe_cdx("http://example.net/gone", 403, [])
+    cov = Coverage()
+    cov.exclusions(led.version(), led.freshness())
+    record = cov.to_dict()
+    assert record["exclusions"]["freshness"]["by_origin"]["operator"] == 1
+    text = render_coverage(record)
+    line = next(line for line in text.splitlines() if line.startswith("Exclusion ledger"))
+    assert led.version() in line
+    assert "operator 1" in line and "observed 1" in line and "personal_withdrawn 1" in line
+    assert render_coverage(json.loads(json.dumps(record))) == text

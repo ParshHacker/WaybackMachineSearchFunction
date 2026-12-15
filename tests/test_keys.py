@@ -626,3 +626,93 @@ def test_meter_refuses_bad_input(
 def test_usage_report_refuses_a_bad_month(ks: KeyStore, month: object) -> None:
     with pytest.raises(ValueError):
         ks.usage_report(month)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+def test_the_minute_window_holds_across_the_utc_midnight(db_path: Path, clock: FakeClock) -> None:
+    plans = dict(PLANS, anonymous={"per_minute": 5, "per_day": 0})
+    with KeyStore(db_path, plans, clock=clock) as store:
+        _at(clock, T0 + TO_MIDNIGHT - 0.5)  # half a second before a UTC midnight
+        before = [store.check_limits(None, "192.0.2.10", ROUTE) for _ in range(5)]
+        assert before == [(True, 0)] * 5
+        _at(clock, T0 + TO_MIDNIGHT + 0.5)  # the pseudonym has changed
+        after = [store.check_limits(None, "192.0.2.77", ROUTE) for _ in range(5)]
+        assert after == [(False, 59)] * 5  # the same /24: the calls before midnight count
+        assert store.check_limits(None, "198.51.100.1", ROUTE) == (True, 0)  # another prefix
+        _at(clock, T0 + TO_MIDNIGHT + 59.5)
+        assert store.check_limits(None, "192.0.2.10", ROUTE) == (True, 0)
+        # A minute after the rotation yesterday's key and windows are gone from memory.
+        _at(clock, T0 + TO_MIDNIGHT + 61)
+        store.check_limits(None, "203.0.113.1", ROUTE)
+        assert store._previous_ip_key is None and store._previous_windows == {}
+
+
+def test_the_day_count_still_starts_again_at_midnight(db_path: Path, clock: FakeClock) -> None:
+    plans = dict(PLANS, anonymous={"per_minute": 0, "per_day": 2})
+    with KeyStore(db_path, plans, clock=clock) as store:
+        _at(clock, T0 + TO_MIDNIGHT - 10)
+        assert [store.check_limits(None, "192.0.2.10", ROUTE)[0] for _ in range(3)] == [
+            True,
+            True,
+            False,
+        ]
+        _at(clock, T0 + TO_MIDNIGHT + 1)
+        assert store.check_limits(None, "192.0.2.10", ROUTE) == (True, 0)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/search_past/zzsecretquestionzz-about-my-neighbour",
+        "/v1/fetch/http:%2F%2Fexample.com%2Fprivate",
+        "/v1/host_as_of/example.com",
+        "/v1/unknown",
+        "mcp:anything",
+    ],
+)
+def test_only_known_route_names_are_metered_or_limited(
+    ks: KeyStore, db_path: Path, route: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        ks.meter(None, route)
+    assert route not in str(caught.value)
+    with pytest.raises(ValueError) as caught:
+        ks.check_limits(None, None, route)
+    assert route not in str(caught.value)
+    assert ks.usage_report("2026-03") == []
+    assert route.encode("ascii") not in _file_bytes(db_path)
+
+
+def test_every_listed_route_is_accepted_and_a_server_may_pass_its_own(
+    db_path: Path, clock: FakeClock
+) -> None:
+    with KeyStore(db_path, PLANS, clock=clock) as store:
+        for route in sorted(keys_module.ROUTES):
+            store.meter(None, route)
+        assert len(store.usage_report("2026-03")) == len(keys_module.ROUTES)
+    with KeyStore(db_path, PLANS, clock=clock, routes=["/v2/search"]) as store:
+        store.meter(None, "/v2/search")
+        with pytest.raises(ValueError):
+            store.meter(None, ROUTE)
+    for bad in ("/v1/search", [], ["/v1/x?q=1"], [None], 7):
+        with pytest.raises(ValueError):
+            KeyStore(db_path, PLANS, clock=clock, routes=bad)  # type: ignore[arg-type]
+
+
+def test_error_messages_never_repeat_what_they_refuse(ks: KeyStore) -> None:
+    secret = "zzsecretquestionzz about my neighbour"
+    for route in (f"/v1/search_past?q={secret}", f"/v1/search_past#{secret}", secret):
+        with pytest.raises(ValueError) as caught:
+            ks.meter(None, route)
+        assert "zzsecretquestionzz" not in str(caught.value)
+        with pytest.raises(ValueError) as caught:
+            ks.check_limits(None, None, route)
+        assert "zzsecretquestionzz" not in str(caught.value)
+    with pytest.raises(ValueError) as caught:
+        ks.check_limits(None, ("203.0.113.77", 51234), ROUTE)  # type: ignore[arg-type]
+    assert "203.0.113.77" not in str(caught.value) and "tuple" in str(caught.value)
+    with pytest.raises(ValueError) as caught:
+        ks.meter(OPERATOR_TOKEN, ROUTE)  # type: ignore[arg-type]  # a token where info belongs
+    assert OPERATOR_TOKEN not in str(caught.value)

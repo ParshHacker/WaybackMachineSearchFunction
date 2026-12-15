@@ -5,13 +5,14 @@ a reason and an origin. It is checked at ingest, at the frontier queue, in
 every lane before results are merged, at serving and at export (DESIGN
 section 2, invariant 4). The ledger is its own SQLite file (``ledger.db``
 beside the store), created on first use and kept in WAL mode, with two
-insert-only tables:
+insert-only tables (schema 2 in ``PRAGMA user_version``):
 
 ``entries``
     id, SURT prefix, ``from_ts`` and ``to_ts`` (ISO-8601 UTC, either may be
     NULL for an open end), reason (one of ``REASONS``), origin (free text such
     as ``"operator:cli"`` or ``"observed:cdx"``; the text before the first
-    colon is its class, see ``origin_class``) and ``added_at``.
+    colon is its class, see ``origin_class``), ``added_at`` and ``exact``
+    (1 when the entry covers its key only, not what lies under it).
 ``lifts``
     entry id, reason, ``added_at``. A lift reverses an entry without erasing
     it, so the history of every decision stays readable.
@@ -20,7 +21,12 @@ Prefixes match at defined boundaries only: the SURT host (up to ``)``), then
 each path segment ending in ``/``, so ``com,example)/foo/`` never matches
 ``com,example)/foobar``. The canonicaliser (``surt.urlkey_guess``) and the
 boundary test (``surt.surt_prefix_matches``) are injected, with those two as
-the defaults, imported only when first used.
+the defaults, imported only when first used. Every key the ledger tests comes
+from that canonicaliser, so a SURT prefix is put through it too when it is
+added (``www`` labels and default ports dropped, query parameters sorted, and
+so on): a prefix copied from another tool in another spelling still matches.
+An entry pastsearch observed because one capture vanished (``observed_vanished``)
+is exact: it covers that URL's key and nothing under it.
 
 ``is_excluded`` is called for every row by every lane, so the entries are
 loaded once and reloaded only when the file has changed: SQLite's
@@ -31,16 +37,26 @@ a check costs a few calls of the boundary test, not one per entry.
 
 The partner feed (``export_hmac``) holds one line per active entry with only
 HMAC-SHA256(key, prefix) and the time range. Whoever holds the key can test a
-prefix for membership; nobody can read the list without it. The key comes from
+prefix for membership; without it nobody can read which prefixes are listed.
+What the feed does not hide: how many lines it has, each line's time range (in
+clear, so a partner can test a capture time), and which lines share one
+prefix (they carry the same digest). The key comes from
 ``PASTSEARCH_LEDGER_KEY`` (``hmac_key_from_env``), never from a file.
+
+A missing or empty ``ledger.db`` looks to SQLite like a new database, which
+would lift every exclusion without a word. So the ledger reports its entry
+count (``on_count``) to whoever keeps a floor outside the file (``App`` keeps
+it in the store), and refuses to open (``RuntimeError``) when the file holds
+fewer entries than that floor (``min_entries``).
 
 This module must never:
 
 - update or delete a row: entries and lifts are only inserted, and database
   triggers refuse anything else;
 - write the HMAC key to any file, log, repr or error message;
-- let an unknown or unreadable capture time escape an exclusion: it matches
-  every range;
+- let an unknown, unreadable or partly known capture time escape an
+  exclusion: an unknown time matches every range, and a time known only to
+  the year or month is covered when any part of that period is;
 - claim to mirror the Internet Archive's own exclusions. It holds only what
   the operator was told about or what pastsearch observed itself (a CDX 403,
   or an empty CDX answer for a capture held before). The Archive publishes no
@@ -52,6 +68,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -66,9 +83,19 @@ from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pastsearch.config import LEDGER_KEY_ENV, MODES
-from pastsearch.util import DateLike, parse_date, to_iso, unwrap_archive_url
+from pastsearch.util import (
+    ARCHIVE_HOSTS,
+    DateLike,
+    host_matches,
+    parse_date,
+    to_iso,
+    unwrap_archive_url,
+)
+
+log = logging.getLogger("pastsearch")
 
 __all__ = [
     "MIN_KEY_BYTES",
@@ -111,7 +138,11 @@ MIN_KEY_BYTES = 16
 _FUTURE_SLACK_SECONDS = 60.0
 _DAY_SECONDS = 86400.0
 _MAX_ORIGIN_CHARS = 500
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2  # 2: entries.exact
+
+# Reasons whose entries cover their key only (observe_cdx): one capture that
+# vanished says nothing about the rest of the site or folder.
+_EXACT_REASONS = frozenset({"observed_vanished"})
 
 # A SURT key or prefix: host labels (with commas, a port, an IP) then ")".
 _SURT_RE = re.compile(r"^[a-z0-9_.:\-\[\],]+\)", re.IGNORECASE)
@@ -119,6 +150,13 @@ _SURT_RE = re.compile(r"^[a-z0-9_.:\-\[\],]+\)", re.IGNORECASE)
 _SURT_DOMAIN_RE = re.compile(r"^[a-z0-9_\-]+(?:,[a-z0-9_\-]+)*,$", re.IGNORECASE)
 _PORT_RE = re.compile(r":[0-9]*$")
 _WHITESPACE_RE = re.compile(r"\s")
+_IPV4_RE = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
+# The path of a Wayback (or Arquivo.pt) replay link whose replayed URL has no
+# scheme: /web/2009/example.com/a. Read only on an archive host, so an ordinary
+# path elsewhere is never taken for a replay.
+_SCHEMELESS_REPLAY_RE = re.compile(
+    r"^/(?:web|wayback|noFrame/replay)/[0-9]{4,14}[a-z_]*/+(?P<rest>[^/?#].*)$", re.IGNORECASE
+)
 # A well-formed urlkey that no real prefix covers, used to ask the matcher
 # whether it can read a new prefix at all.
 _PROBE_KEY = "invalid,probe)/"
@@ -126,6 +164,7 @@ _PROBE_KEY = "invalid,probe)/"
 KeyFn = Callable[[str], str]
 PrefixFn = Callable[[str, str], bool]
 TraceFn = Callable[[str], object]
+CountFn = Callable[[int], object]
 
 _SCHEMA: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS entries ("
@@ -137,7 +176,8 @@ _SCHEMA: tuple[str, ...] = (
     + ", ".join(f"'{reason}'" for reason in REASONS)
     + ")),"
     " origin TEXT NOT NULL DEFAULT '',"
-    " added_at TEXT NOT NULL)",
+    " added_at TEXT NOT NULL,"
+    " exact INTEGER NOT NULL DEFAULT 0 CHECK (exact IN (0, 1)))",
     "CREATE TABLE IF NOT EXISTS lifts ("
     " id INTEGER PRIMARY KEY AUTOINCREMENT,"
     " entry_id INTEGER NOT NULL REFERENCES entries(id),"
@@ -183,9 +223,11 @@ def _key_bytes(key: object) -> bytes:
 def hmac_prefix(key: bytes | str, prefix: str) -> str:
     """HMAC-SHA256 of a SURT prefix under ``key``, as 64 hex digits.
 
-    The prefix is stripped and lower-cased first, as the ledger stores it, so
-    a partner holding the key gets the same digest as the feed. A key shorter
-    than ``MIN_KEY_BYTES`` or an empty prefix raises ``ValueError``.
+    The prefix is stripped and lower-cased first. The ledger stores (and
+    signs) prefixes in the canonical form of its keys, so a partner holding
+    the key gets the feed's digest for a prefix written that way
+    (``com,example)/foo/``, not ``com,example,www:80)/foo/``). A key shorter than
+    ``MIN_KEY_BYTES`` or an empty prefix raises ``ValueError``.
     """
     secret = _key_bytes(key)
     if not isinstance(prefix, str) or not prefix.strip():
@@ -261,6 +303,22 @@ def _range(from_ts: DateLike, to_ts: DateLike) -> tuple[datetime | None, datetim
     return low, high
 
 
+def _capture_span(ts: object) -> tuple[datetime | None, datetime | None]:
+    """The first and last second a capture time may stand for; ``(None, None)`` when unknown.
+
+    A full timestamp gives one second twice; ``"2009"`` gives the whole year
+    and ``"2009-07"`` the whole month, because a capture known only that far
+    may lie anywhere in it (the same weakest reading ``dating`` takes).
+    """
+    if ts is None:
+        return None, None
+    start = parse_date(ts)  # type: ignore[arg-type]
+    end = parse_date(ts, end=True)  # type: ignore[arg-type]
+    if start is None or end is None:
+        return None, None
+    return start.replace(microsecond=0), end.replace(microsecond=0)
+
+
 def _host_bucket(host: str) -> str | None:
     """The first two SURT labels of a host (``com,example``), or the whole host when it has no comma."""
     host = _PORT_RE.sub("", host)
@@ -288,6 +346,48 @@ def _prefix_bucket(prefix: str) -> str | None:
     return None
 
 
+def _unwrap_replay(url: str) -> str:
+    """The page a replay link replays (``util.unwrap_archive_url``), also when it has no scheme.
+
+    ``https://web.archive.org/web/2009/example.com/a`` is a form the Wayback
+    Machine accepts and pages link to; the replayed address is then read as
+    ``http://example.com/a``. Only a link on one of ``util.ARCHIVE_HOSTS`` is
+    read that way. Anything else comes back unchanged.
+    """
+    original = unwrap_archive_url(url)
+    if original != url:
+        return original
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return url
+    if not host_matches(parts.hostname or "", ARCHIVE_HOSTS):
+        return url
+    found = _SCHEMELESS_REPLAY_RE.match(url.split(parts.netloc, 1)[1])
+    if found is None:
+        return url
+    return unwrap_archive_url("http://" + found["rest"])
+
+
+def _surt_host_and_port(host_part: str) -> tuple[str, str]:
+    """``(host name as a dotted name, ":port" or "")`` of the part of a SURT before ``)``.
+
+    ``com,example,www:8080`` gives ``("www.example.com", ":8080")``; empty
+    labels (Heritrix writes ``com,example,www,``) are dropped; an IP address
+    or a bracketed IPv6 address is kept as it is.
+    """
+    if host_part.startswith("["):
+        close = host_part.find("]")
+        if close == -1:
+            return host_part, ""
+        return host_part[: close + 1], host_part[close + 1 :]
+    name, colon, port = host_part.partition(":")
+    labels = [label for label in name.split(",") if label]
+    return ".".join(reversed(labels)), colon + port
+
+
 # ---------------------------------------------------------------------- entries
 
 
@@ -295,8 +395,11 @@ def _prefix_bucket(prefix: str) -> str | None:
 class LedgerEntry:
     """One exclusion as stored: prefix, inclusive ISO-8601 range (None = open), reason, origin.
 
-    ``lifted`` is True once a lift reverses it. ``covers(when)`` says whether a
-    capture time falls in the range; an unknown time (None) is always covered.
+    ``lifted`` is True once a lift reverses it. ``exact`` is True when the
+    entry covers its key only (``observed_vanished``), not the keys under it.
+    ``covers(when)`` says whether a capture time falls in the range, and
+    ``overlaps(start, end)`` whether any part of a period does; an unknown
+    time (None) is always covered.
     """
 
     id: int
@@ -309,12 +412,22 @@ class LedgerEntry:
     lifted: bool = False
     low: datetime | None = field(default=None, repr=False, compare=False)
     high: datetime | None = field(default=None, repr=False, compare=False)
+    exact: bool = False
 
     def covers(self, when: datetime | None) -> bool:
         """True when ``when`` (UTC, whole seconds) is inside the range, or is None."""
-        if when is None:
+        return self.overlaps(when, when)
+
+    def overlaps(self, start: datetime | None, end: datetime | None) -> bool:
+        """True when the period ``start``..``end`` (inclusive) meets the range; None means unknown.
+
+        A capture time known only to the year (``"2009"``) is the whole year:
+        it is covered when any second of it is, because the capture may have
+        been made in that second. An unknown start or end is always covered.
+        """
+        if start is None or end is None:
             return True
-        return (self.low is None or when >= self.low) and (self.high is None or when <= self.high)
+        return (self.low is None or end >= self.low) and (self.high is None or start <= self.high)
 
 
 @dataclass(frozen=True)
@@ -343,6 +456,7 @@ def _build_snapshot(entry_rows: list[sqlite3.Row], lift_rows: list[sqlite3.Row])
             lifted=int(row["id"]) in lifted,
             low=parse_date(row["from_ts"]) if row["from_ts"] else None,
             high=parse_date(row["to_ts"]) if row["to_ts"] else None,
+            exact=bool(row["exact"]),
         )
         for row in entry_rows
     )
@@ -395,6 +509,16 @@ class ExclusionLedger:
     ``surt.urlkey_guess`` and ``surt.surt_prefix_matches``. ``trace``, when
     given, receives every SQL statement the ledger runs (for audits and tests).
 
+    ``min_entries`` (a whole number, default 0) is the number of entries the
+    file is known to have held: when the file is opened (on first use) with
+    fewer, because it was deleted, emptied or replaced by an older copy, every
+    method raises ``RuntimeError`` instead of answering "not excluded".
+    ``on_count``, when given, is called with the number of entries once the
+    file is opened and after every write, so the caller can keep that floor
+    somewhere other than this file (``App`` keeps it in the store); an
+    exception it raises is logged, never raised, because the write it reports
+    is already committed.
+
     One instance may be shared by many threads. Bad arguments raise
     ``ValueError``; a closed ledger raises ``RuntimeError``.
     """
@@ -408,6 +532,8 @@ class ExclusionLedger:
         prefix_fn: PrefixFn | None = None,
         *,
         trace: TraceFn | None = None,
+        min_entries: int = 0,
+        on_count: CountFn | None = None,
     ) -> None:
         if not isinstance(path, (str, PathLike)):
             raise ValueError(f"path must be a str or a path, got {type(path).__name__}")
@@ -416,6 +542,10 @@ class ExclusionLedger:
                 raise ValueError(f"{name} must be callable")
         if trace is not None and not callable(trace):
             raise ValueError("trace must be callable or None")
+        if on_count is not None and not callable(on_count):
+            raise ValueError("on_count must be callable or None")
+        if isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 0:
+            raise ValueError("min_entries must be a whole number of at least 0")
         if clock is None:
             raise ValueError("clock must be callable")
         self.path = Path(path)
@@ -424,12 +554,15 @@ class ExclusionLedger:
         self._key_fn: KeyFn = key_fn or _default_key_fn
         self._prefix_fn: PrefixFn = prefix_fn or _default_prefix_fn
         self._trace = trace
+        self._min_entries = min_entries
+        self._on_count = on_count
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._closed = False
         self._snap: _Snapshot | None = None
         self._data_version: int | None = None
         self._stale = True
+        self._pending_count: int | None = None  # for on_count, reported outside the lock
 
     def __repr__(self) -> str:
         return f"ExclusionLedger({str(self.path)!r})"
@@ -481,8 +614,23 @@ class ExclusionLedger:
                     raise RuntimeError(f"{self.path} was written by a newer pastsearch")
                 for statement in _SCHEMA:
                     conn.execute(statement)
+                columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(entries)")}
+                if "exact" not in columns:
+                    # Schema 1 to 2. Old entries keep the prefix reach they had (fail closed).
+                    conn.execute(
+                        "ALTER TABLE entries ADD COLUMN "
+                        "exact INTEGER NOT NULL DEFAULT 0 CHECK (exact IN (0, 1))"
+                    )
                 if found < _SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                held = self._count(conn)
+                if held < self._min_entries:
+                    raise RuntimeError(
+                        f"the exclusion ledger {self.path} holds fewer entries ({held}) than "
+                        f"it was known to hold ({self._min_entries}): it was deleted, emptied or "
+                        "replaced by an older copy. Restore it from a backup; nothing is served "
+                        "until then, because a lost exclusion would be served as allowed."
+                    )
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -491,7 +639,28 @@ class ExclusionLedger:
             conn.close()
             raise
         self._conn = conn
+        self._pending_count = held
         return conn
+
+    @staticmethod
+    def _count(conn: sqlite3.Connection) -> int:
+        return int(conn.execute("SELECT count(*) FROM entries").fetchone()[0])
+
+    def _report_count(self) -> None:
+        """Hand a pending entry count to ``on_count``; its failure is logged, never raised.
+
+        Called only after the ledger's lock is released: ``on_count`` may take
+        the store's lock, and the store calls this ledger while holding its own
+        (``Store.purge``), so holding both here could deadlock.
+        """
+        with self._lock:
+            count, self._pending_count = self._pending_count, None
+        if count is None or self._on_count is None:
+            return
+        try:
+            self._on_count(count)
+        except Exception as exc:
+            log.warning("pastsearch: could not record the exclusion ledger's entry count: %r", exc)
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -501,6 +670,7 @@ class ExclusionLedger:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
+                count = self._count(conn)
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -508,6 +678,8 @@ class ExclusionLedger:
             finally:
                 self._stale = True
             conn.execute("COMMIT")
+            self._pending_count = count
+        self._report_count()
 
     def _snapshot(self) -> _Snapshot:
         """The loaded entries, reloaded first if this or any other connection has written."""
@@ -518,7 +690,7 @@ class ExclusionLedger:
                 conn.execute("BEGIN")
                 try:
                     entry_rows = conn.execute(
-                        "SELECT id, prefix, from_ts, to_ts, reason, origin, added_at "
+                        "SELECT id, prefix, from_ts, to_ts, reason, origin, added_at, exact "
                         "FROM entries ORDER BY id"
                     ).fetchall()
                     lift_rows = conn.execute(
@@ -531,7 +703,9 @@ class ExclusionLedger:
                 self._snap = _build_snapshot(entry_rows, lift_rows)
                 self._data_version = data_version
                 self._stale = False
-            return self._snap
+            snap = self._snap
+        self._report_count()
+        return snap
 
     def _now_iso(self) -> str:
         now = datetime.fromtimestamp(self._clock(), UTC)
@@ -555,7 +729,7 @@ class ExclusionLedger:
         if "://" not in text and not text.startswith("//") and _SURT_RE.match(text):
             return (text.lower(),)
         keys = [self._url_key(text)]
-        original = unwrap_archive_url(text)
+        original = _unwrap_replay(text)
         if original != text:
             keys.append(self._url_key(original))
         found = tuple(dict.fromkeys(key for key in keys if key))
@@ -563,8 +737,58 @@ class ExclusionLedger:
             raise ValueError(f"{text[:200]!r} has no usable host")
         return found
 
+    def _canonical_prefix(self, text: str) -> str:
+        """A SURT prefix put through the canonicaliser the keys come from (``key_fn``).
+
+        Every key the ledger tests is ``key_fn(url)``, which drops ``www``
+        labels and default ports, sorts the query and so on. A prefix spelled
+        another way (copied from a Heritrix SURT, say) would be stored, counted
+        and exported, yet never match anything. So the host is read back into
+        a URL (``http://``, so ``:80`` is the default port), keyed, and the key
+        is stored, keeping the operator's own spelling of the two forms the
+        matcher reads alike: a bare ``host)`` stays bare, and a path written
+        with a trailing ``/`` keeps it. A domain prefix (``com,example,``) is
+        kept as it is, but one the canonicaliser would spell differently (a
+        trailing ``www`` label) raises ``ValueError``, and so does a host
+        written with dots (``example.com)/``) unless it is an IPv4 address,
+        because a SURT host is written in reverse with commas. A prefix whose
+        part after ``)`` does not start with ``/`` is left for the matcher to
+        refuse.
+        """
+        host_part, paren, rest = text.partition(")")
+        if not paren:  # a domain: every host under it
+            host, port = _surt_host_and_port(text)
+            if port or not host:
+                raise ValueError(f"not a domain prefix: {text[:200]!r}")
+            spelled = self._url_key(f"http://{host}/").partition(")")[0]
+            if spelled != text[:-1]:
+                raise ValueError(
+                    f"the domain prefix {text[:200]!r} would never match: the canonicaliser "
+                    f"keys that host as {spelled!r} (a leading www label is dropped from every "
+                    "key); write the prefix without it"
+                )
+            return text
+        if rest and not rest.startswith("/"):
+            return text  # not a prefix form: the matcher refuses it below
+        host, port = _surt_host_and_port(host_part)
+        name = host_part.partition(":")[0]
+        if "." in name and not name.startswith("[") and not _IPV4_RE.fullmatch(name):
+            raise ValueError(
+                f"the prefix {text[:200]!r} writes its host with dots; a SURT host is written "
+                "in reverse with commas (com,example)/...), or give the URL instead"
+            )
+        key = self._url_key(f"http://{host}{port}{rest or '/'}") if host else ""
+        if not key:
+            raise ValueError(f"the prefix {text[:200]!r} names no host the canonicaliser can key")
+        key_host, _, key_rest = key.partition(")")
+        if not rest:
+            return f"{key_host})"  # "com,example)": that host, as written
+        if rest.endswith("/") and not key_rest.endswith("/") and "?" not in key_rest:
+            key += "/"  # the folder as written; the matcher reads /foo and /foo/ alike
+        return key
+
     def _prefix_of(self, prefix_or_url: object) -> str:
-        """The stored form of a prefix: a SURT prefix as given (lower case), or a URL's key."""
+        """The stored form of a prefix: a SURT prefix in canonical form, or a URL's key."""
         if not isinstance(prefix_or_url, str) or not prefix_or_url.strip():
             raise ValueError("prefix must be a non-empty SURT prefix or URL")
         text = prefix_or_url.strip()
@@ -573,9 +797,9 @@ class ExclusionLedger:
             if _SURT_RE.match(text) or _SURT_DOMAIN_RE.match(text):
                 if _WHITESPACE_RE.search(text):
                     raise ValueError("a SURT prefix cannot contain spaces")
-                prefix = text.lower()
+                prefix = self._canonical_prefix(text.lower())
         if not prefix:
-            prefix = self._url_key(unwrap_archive_url(text))
+            prefix = self._url_key(_unwrap_replay(text))
             if not prefix:
                 raise ValueError(f"{text[:200]!r} has no usable host")
         # Ask the matcher once now, so a prefix it cannot read never reaches is_excluded.
@@ -586,8 +810,8 @@ class ExclusionLedger:
         return prefix
 
     def _matches(self, snap: _Snapshot, keys: tuple[str, ...], ts: object) -> bool:
-        when: datetime | None = None
-        when_read = False
+        span: tuple[datetime | None, datetime | None] = (None, None)
+        span_read = False
         for key in keys:
             bucket = _key_bucket(key)
             if bucket is None:
@@ -595,15 +819,17 @@ class ExclusionLedger:
             else:
                 candidates = (*snap.unbucketed, *snap.buckets.get(bucket, ()))
             for entry in candidates:
-                if not self._prefix_fn(entry.prefix, key):
+                if entry.exact:
+                    if key.rstrip("/") != entry.prefix.rstrip("/"):
+                        continue
+                elif not self._prefix_fn(entry.prefix, key):
                     continue
                 if entry.low is None and entry.high is None:
                     return True
-                if not when_read:
-                    parsed = parse_date(ts) if ts is not None else None  # type: ignore[arg-type]
-                    when = None if parsed is None else parsed.replace(microsecond=0)
-                    when_read = True
-                if entry.covers(when):
+                if not span_read:
+                    span = _capture_span(ts)
+                    span_read = True
+                if entry.overlaps(*span):
                     return True
         return False
 
@@ -621,7 +847,12 @@ class ExclusionLedger:
 
         ``prefix_or_url`` is a SURT prefix (``com,example)/foo/``, or
         ``com,example,`` for every subdomain), or a URL, which is turned into
-        its key (a replay link is read as the page it replays). ``from_ts`` and
+        its key (a replay link is read as the page it replays, with or without
+        the replayed URL's scheme). A SURT prefix is stored in the canonical
+        form of the keys (``com,example,www:80)/Foo/`` is stored as
+        ``com,example)/foo/``), so it matches the URLs it was written for; a
+        domain prefix ending in a ``www`` label, or a host written with dots,
+        is refused. ``from_ts`` and
         ``to_ts`` bound the capture times it covers, inclusively: the start of
         ``from_ts``'s period and the end of ``to_ts``'s (``to_ts="2009"`` runs
         to 2009-12-31T23:59:59Z); None leaves that end open. ``reason`` is one
@@ -676,14 +907,17 @@ class ExclusionLedger:
     ) -> int | None:
         """Record what a CDX answer for ``url`` shows about exclusion; the entry id, or None.
 
-        A 403 adds an ``observed_403`` entry. A 2xx answer with no rows, for a
-        URL whose captures pastsearch held before (``held``: their timestamps,
-        only those inside the range the query covered), adds an
-        ``observed_vanished`` entry. Both cover the URL's key for all time and
-        have the origin ``OBSERVED_ORIGIN``. While such an entry is in force,
-        a repeat observation returns its id instead of adding another. Any
-        other answer adds nothing. A status that is not an int in 100..599 or
-        a URL without a host raises ``ValueError``.
+        A 403 adds an ``observed_403`` entry, which covers the URL's key and
+        what lies under it, as an operator's prefix does. A 2xx answer with no
+        rows, for a URL whose captures pastsearch held before (``held``: their
+        timestamps, only those inside the range the query covered), adds an
+        ``observed_vanished`` entry, which is exact: it covers that URL's key
+        only, never the rest of the folder or host (one capture that vanished
+        says nothing about its neighbours). Both last for all time and have
+        the origin ``OBSERVED_ORIGIN``. While such an entry is in force, a
+        repeat observation returns its id instead of adding another. Any other
+        answer adds nothing. A status that is not an int in 100..599 or a URL
+        without a host raises ``ValueError``.
         """
         if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
             raise ValueError(f"status must be an HTTP status code, got {status!r}")
@@ -698,20 +932,21 @@ class ExclusionLedger:
             reason = "observed_vanished"
         else:
             return None
+        exact = 1 if reason in _EXACT_REASONS else 0
         with self._write() as conn:
             existing = conn.execute(
                 "SELECT e.id FROM entries AS e WHERE e.prefix = ? AND e.reason = ? "
-                "AND e.from_ts IS NULL AND e.to_ts IS NULL "
+                "AND e.from_ts IS NULL AND e.to_ts IS NULL AND e.exact = ? "
                 "AND NOT EXISTS (SELECT 1 FROM lifts AS l WHERE l.entry_id = e.id) "
                 "ORDER BY e.id LIMIT 1",
-                (prefix, reason),
+                (prefix, reason, exact),
             ).fetchone()
             if existing is not None:
                 return int(existing["id"])
             cursor = conn.execute(
-                "INSERT INTO entries(prefix, from_ts, to_ts, reason, origin, added_at) "
-                "VALUES (?, NULL, NULL, ?, ?, ?)",
-                (prefix, reason, OBSERVED_ORIGIN, self._now_iso()),
+                "INSERT INTO entries(prefix, from_ts, to_ts, reason, origin, added_at, exact) "
+                "VALUES (?, NULL, NULL, ?, ?, ?, ?)",
+                (prefix, reason, OBSERVED_ORIGIN, self._now_iso(), exact),
             )
             return int(cursor.lastrowid or 0)
 
@@ -721,10 +956,13 @@ class ExclusionLedger:
         """True when an unlifted entry covers this URL (or urlkey) at capture time ``ts``.
 
         An entry covers it when its prefix matches the key at a boundary
-        (``prefix_fn``) and ``ts`` falls in its range. ``ts`` None, or a value
-        that is not a readable date, matches any range. A replay link is
-        checked as itself and as the page it replays. Text that is neither a
-        urlkey nor a URL with a host raises ``ValueError``.
+        (``prefix_fn``), or equals it for an exact entry, and ``ts`` falls in
+        its range. ``ts`` None, or a value that is not a readable date, matches
+        any range; a ``ts`` known only to the year or month (``"2009"``) is
+        covered when any part of that period is. A replay link (with or
+        without the replayed URL's scheme) is checked as itself and as the page
+        it replays. Text that is neither a urlkey nor a URL with a host raises
+        ``ValueError``.
         """
         keys = self._keys_for(url_or_urlkey)
         return self._matches(self._snapshot(), keys, ts)
@@ -838,10 +1076,16 @@ class ExclusionLedger:
         """Write the partner feed to ``path`` and return the number of lines.
 
         One JSON line per distinct active (prefix, range): ``prefix_hmac``
-        (``hmac_prefix(key, prefix)``), ``from_ts`` and ``to_ts`` (ISO-8601 or
-        null), sorted, so the order says nothing about when entries were added.
-        The file is replaced atomically. Without a key this raises
-        ``ValueError`` and writes nothing; the key itself is never written.
+        (``hmac_prefix(key, prefix)`` of the stored, canonical prefix, as
+        ``entries()`` shows it), ``from_ts`` and ``to_ts`` (ISO-8601 or null),
+        sorted, so the order says nothing about when entries were added. An
+        exact entry is written like any other, so a partner reads it as a
+        prefix (wider, never narrower). Without the key nobody can tell which
+        prefixes are listed, but the number of lines, the ranges (in clear)
+        and which lines share a prefix (the same digest) are visible to anyone
+        holding the file. The file is replaced atomically. Without a key this
+        raises ``ValueError`` and writes nothing; the key itself is never
+        written.
         """
         if self._sign is None:
             raise ValueError(
@@ -890,6 +1134,8 @@ class ExclusionLedger:
         purge = getattr(store, "purge", None)
         if not callable(purge):
             raise ValueError("the store has no purge(match) method")
+        # Open (and report the entry count) now, not from inside the store's transaction.
+        self._snapshot()
 
         def match(url: str, capture_ts: DateLike = None) -> bool:
             try:

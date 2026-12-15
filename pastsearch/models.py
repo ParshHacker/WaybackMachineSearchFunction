@@ -11,8 +11,9 @@ that dates it (``evidence_date`` and ``evidence_basis``), and the period label
 code gave it. The three dates (evidence, capture, dateline) stay apart; this
 module never merges them and never computes a label (``dating.py`` does).
 
-This module must never do I/O, make a request, or hold anything but plain,
-JSON-ready values.
+This module must never do I/O, make a request, hold anything but plain,
+JSON-ready values, or let a Hit carry a per-person identifier in ``extra``
+(it is scrubbed with ``licences.scrub_identifiers``).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from pastsearch.dating import PERIOD_EVIDENCE, PERIOD_ORDER
+from pastsearch.licences import scrub_identifiers
 from pastsearch.util import host_of, parse_date
 
 __all__ = [
@@ -126,13 +128,17 @@ class Hit:
     ``evidence_count`` how many such signals there are. ``label`` is the
     period label code computed (one of ``PERIOD_LABELS``; ``U`` until then).
     ``voice`` is the voice key of the page's author, ``hit_id`` a stable id
-    for trails, and ``extra`` lane-specific JSON-ready values.
+    for trails, and ``extra`` lane-specific JSON-ready values, from which
+    per-person identifiers (``author``, ``user_id``, an ``author_<name>`` tag,
+    ... see ``licences.scrub_identifiers``) are removed, at any depth, when
+    the Hit is made and again by ``to_dict``: an upstream row copied whole
+    into ``extra`` must not publish who wrote or saved it.
 
     Bad values raise ``ValueError``: a ``page`` that is not a Page, an empty
     lane, a score that is not a finite number, an unreadable
     ``evidence_date``, an unknown basis or label, a negative or non-integer
     count, and an ``extra`` that is not a JSON-serialisable dict with string
-    keys. ``extra`` is copied, so the caller's dict is never shared.
+    keys. ``extra`` is copied (scrubbed), so the caller's dict is never shared.
     """
 
     page: Page
@@ -189,7 +195,7 @@ class Hit:
             json.dumps(self.extra, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Hit.extra must be JSON-serialisable: {exc}") from None
-        self.extra = copy.deepcopy(self.extra)
+        self.extra = copy.deepcopy(scrub_identifiers(self.extra))
 
     @property
     def is_period_evidence(self) -> bool:
@@ -211,7 +217,7 @@ class Hit:
             label=self.label,
             voice=self.voice,
             hit_id=self.hit_id,
-            extra=copy.deepcopy(self.extra),
+            extra=copy.deepcopy(scrub_identifiers(self.extra)),
         )
         return data
 

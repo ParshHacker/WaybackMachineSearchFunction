@@ -279,15 +279,34 @@ def test_local_mode_may_show_a_withdrawn_personal_voice_as_a_pointer_with_the_re
 
 def test_a_closed_host_is_never_a_withdrawal() -> None:
     assert visibility({"url": PERSONAL, "closed": True}, "shared") == ("visible", "")
-    # the host shut: whatever else the record says, the author did not withdraw
-    assert visibility({"url": PERSONAL, "closed": True, "withdrawn": True}, "shared") == (
-        "visible",
-        "",
-    )
-    assert visibility({"url": PERSONAL, "closed": True, "withdrawn": True}, "local") == (
-        "visible",
-        "",
-    )
+    # The host shut, so every page is gone: a withdrawal inferred from that is no withdrawal.
+    # (Before the M1a review closed=True also overrode an explicit withdrawal; see below.)
+    inferred = {"url": PERSONAL, "closed": True, "withdrawn": True, "withdrawal_source": "inferred"}
+    assert visibility(inferred, "shared") == ("visible", "")
+    assert visibility(inferred, "local") == ("visible", "")
+
+
+@pytest.mark.parametrize("source", [None, "explicit"])
+def test_an_explicit_withdrawal_counts_on_a_host_that_later_closed(source: str | None) -> None:
+    record = {
+        "url": "http://www.geocities.com/Athens/1234/",
+        "withdrawn": True,
+        "closed": True,
+        "withdrawal_source": source,
+    }
+    assert visibility(record, "shared") == ("hidden", WITHDRAWN_REASON)
+    assert visibility(record, "local") == ("hidden", WITHDRAWN_REASON)
+    pointers = {"show_withdrawn_pointers": True}
+    assert visibility(record, "local", pointers) == ("pointer_only", WITHDRAWN_REASON)
+    # Inferred from absence on a host that is still up, it counts too.
+    open_host = {"url": PERSONAL, "withdrawn": True, "withdrawal_source": "inferred"}
+    assert visibility(open_host, "shared") == ("hidden", WITHDRAWN_REASON)
+
+
+@pytest.mark.parametrize("source", ["", "maybe", 1, True])
+def test_an_unknown_withdrawal_source_is_refused(source: object) -> None:
+    with pytest.raises(ValueError):
+        visibility({"url": PERSONAL, "withdrawn": True, "withdrawal_source": source}, "shared")
 
 
 @pytest.mark.parametrize("kind", ["organisation", "media", "unknown"])

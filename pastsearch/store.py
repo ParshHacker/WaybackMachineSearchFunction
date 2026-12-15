@@ -32,7 +32,10 @@ Questions (patron privacy, DESIGN section 2, invariant 9)
     The question that caused a fetch is never written into a WARC file and
     never stored on a page or sighting row. It goes to ``asks`` (see
     ``Store.asks``), which keeps it for ``cfg.asks_retention_days`` days (0:
-    never recorded) and is purged when the store opens. Page and sighting rows
+    never recorded): it is purged when the store opens and at least hourly
+    while it stays open, readers never return an expired question, and the
+    write-ahead log is emptied after a purge so no copy lingers there. Page
+    and sighting rows
     only point at it (``ask_id``), and the pointer is cleared when the ask is
     purged. Records written before schema 3 may still carry an
     ``X-Pastsearch-Question`` header: the day files are never rewritten.
@@ -64,6 +67,7 @@ Concurrency
 from __future__ import annotations
 
 import json
+import logging
 import math
 import operator
 import os
@@ -97,9 +101,12 @@ __all__ = [
     "Asks",
     "ExternalRootMissing",
     "Store",
+    "StoredRecordUnreadable",
     "fts_query",
     "read_warc_record_at",
 ]
+
+log = logging.getLogger("pastsearch")
 
 QUEUE_STATES: tuple[str, ...] = ("queued", "done", "alive", "failed", "skipped")
 LINK_KINDS: tuple[str, ...] = ("outlink", "blogroll")
@@ -283,6 +290,11 @@ _DROP_HTTP_HEADERS = frozenset({"content-encoding", "transfer-encoding", "conten
 
 _TOKEN_RE = re.compile(r"\w+")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+# An address inside cached JSON or a cache key (Store.purge).
+_ADDRESS_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+# Asks are purged at least this often (store clock seconds) while a store stays open.
+_ASKS_PURGE_INTERVAL = 3600.0
 _DATE_ONLY_RE = re.compile(r"^[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?$|^[0-9]{6}(?:[0-9]{2})?$")
 _MAX_QUERY_TOKENS = 64
 _CACHE_CLOCK_SKEW = 60.0  # seconds a cache row may seem to come from the future
@@ -299,6 +311,25 @@ class ExternalRootMissing(FileNotFoundError):
     Raised when a record under it is read, never when the store opens: the rest
     of the store keeps working, and the pages stay searchable.
     """
+
+
+class StoredRecordUnreadable(ValueError):
+    """A stored record location cannot be read: no record at the offset, or its root is unknown.
+
+    It is a ``ValueError`` (callers that catch one keep working), but it
+    describes the store's own data, not the caller's input, so it declares the
+    error kind ``internal``. Its message never names a file or folder, because
+    ``envelope`` shows the text of a class that declares its kind; ``path``
+    holds the file or folder for the operator's own logs, ``where`` the stored
+    location (``@<root id>/...`` or a day file) it was read from.
+    """
+
+    error_kind = "internal"
+
+    def __init__(self, message: str, *, path: str | None = None, where: str | None = None) -> None:
+        super().__init__(message)
+        self.path = path
+        self.where = where
 
 
 # ------------------------------------------------------------------ helpers
@@ -342,27 +373,58 @@ def _norm_digest(value: str | None) -> str | None:
     return text.upper() or None
 
 
-def _safe_rel(value: object, what: str = "WARC path") -> PurePosixPath:
+def _safe_rel(
+    value: object, what: str = "WARC path", *, windows: bool | None = None
+) -> PurePosixPath:
     """A relative path that stays below its root, with forward slashes; else ValueError.
 
     Checked as written, without resolving links: an absolute path, a ``..``
-    part, a drive or anything else with a ``:`` (``C:x``, ``C:\\x``), a UNC
-    path and an empty path are refused. Backslashes count as separators.
+    part, a first part that looks like a drive (``C:x``, ``C:\\x``), a UNC
+    path and an empty path are refused on every system. Backslashes count as
+    separators. Any other ``:`` in a name is refused only on Windows
+    (``windows`` None means "this system is Windows"), where it would name an
+    alternate data stream; on Linux a colon is an ordinary character, and WARC
+    tools put ISO timestamps (``crawl-2009-01-01T12:00:00Z.warc.gz``) in names.
     """
     if not isinstance(value, str | os.PathLike):
         raise ValueError(f"{what} must be a path, got {value!r}")
     text = os.fspath(value)
     if not isinstance(text, str):
         raise ValueError(f"{what} must be text, got {value!r}")
+    on_windows = os.name == "nt" if windows is None else windows
     rel = PurePosixPath(text.replace("\\", "/"))
     if (
         not rel.parts
         or rel.is_absolute()
         or text.startswith(("/", "\\"))
-        or any(part == ".." or ":" in part for part in rel.parts)
+        or _DRIVE_RE.match(rel.parts[0]) is not None
+        or any(part == ".." or (on_windows and ":" in part) for part in rel.parts)
     ):
         raise ValueError(f"{what} leaves its root: {text!r}")
     return rel
+
+
+def _addresses_in(query_key: str, payload: str) -> list[str]:
+    """Every ``http(s)://`` address in a cache row's key and in any string of its JSON.
+
+    A payload that is not JSON is searched as text. Used by ``Store.purge``,
+    which drops a cached answer that names an excluded address anywhere.
+    """
+    found = _ADDRESS_RE.findall(str(query_key))
+    try:
+        stack: list[object] = [json.loads(payload)]
+    except (TypeError, ValueError):
+        return found + _ADDRESS_RE.findall(str(payload))
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            found.extend(_ADDRESS_RE.findall(value))
+        elif isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return found
 
 
 def _whole_number(value: object, what: str) -> int:
@@ -491,8 +553,9 @@ def read_warc_record_at(path: str | os.PathLike[str], offset: int) -> dict[str, 
     transfer or content encoding removed. An ARC record is read as the WARC
     record it converts to (warcio's ``arc2warc``), so its headers carry the
     same names (``WARC-Target-URI``, ``WARC-Date``). The file may be gzipped
-    per record or plain. ValueError when no record starts there or the offset
-    is negative; OSError when the file cannot be read.
+    per record or plain. ValueError when the offset is negative, and
+    ``StoredRecordUnreadable`` (a ValueError whose message names no path) when
+    no record starts there; OSError when the file cannot be read.
     """
     offset = _whole_number(offset, "a WARC offset")
     if offset < 0:
@@ -502,7 +565,10 @@ def read_warc_record_at(path: str | os.PathLike[str], offset: int) -> dict[str, 
         iterator = ArchiveIterator(handle, arc2warc=True)
         record = next(iter(iterator), None)
         if record is None:
-            raise ValueError(f"no WARC record at offset {offset} of {path}")
+            raise StoredRecordUnreadable(
+                f"no WARC record starts at offset {offset} of the stored file",
+                path=os.fspath(path),
+            )
         status = 0
         http_headers: list[tuple[str, str]] = []
         if record.http_headers is not None:
@@ -661,6 +727,7 @@ class Asks:
         if self.retention_days <= 0:
             return None
         store = self._store
+        store._keep_asks_fresh()
         with store._tx() as conn:
             return store._insert_ask(conn, text, tool_name, store._now())
 
@@ -670,8 +737,18 @@ class Asks:
         Page and sighting rows that pointed at a purged ask keep no pointer
         (``ask_id`` becomes NULL), and question text on frontier queue rows
         added before the same cut-off is cleared. ``older_than_days`` 0 purges
-        every ask. A negative, non-finite or non-numeric value raises
-        ``ValueError``. The store calls this with the retention when it opens.
+        every ask and every queued question, whatever their time stamps say.
+        Any other purge also forgets asks and queued questions stamped more
+        than a minute in the future: after the clock steps back they would
+        otherwise outlive the retention by the size of the step. A negative,
+        non-finite or non-numeric value raises ``ValueError``.
+
+        When anything was removed, the write-ahead log is checkpointed and cut
+        to nothing (``PRAGMA wal_checkpoint(TRUNCATE)``), so the purged text
+        leaves no copy in ``store.db-wal`` either. The store runs this with
+        the retention when it opens and again at least once an hour while it
+        stays open (on the next read or write of a question), and every read
+        hides questions older than the retention in between.
         """
         days: object = self.retention_days if older_than_days is None else older_than_days
         if isinstance(days, bool) or not isinstance(days, int | float):
@@ -679,45 +756,89 @@ class Asks:
         if not math.isfinite(days) or days < 0:
             raise ValueError(f"older_than_days must be a finite number >= 0, got {days!r}")
         store = self._store
-        try:
-            cutoff = to_iso(store._now() - timedelta(days=float(days)))
-        except OverflowError:  # further back than any date: nothing is that old
-            return 0
-        with store._tx() as conn:
-            for table in ("pages", "captures"):
-                conn.execute(
-                    f"UPDATE {table} SET ask_id = NULL "
-                    "WHERE ask_id IN (SELECT id FROM asks WHERE asked_at <= ?)",
-                    (cutoff,),
+        now = store._now()
+        latest = to_iso(now + timedelta(seconds=_CACHE_CLOCK_SKEW))
+        if days == 0:
+            asks_where, queue_where, params = "1 = 1", "1 = 1", ()
+        else:
+            try:
+                cutoff = to_iso(now - timedelta(days=float(days)))
+            except OverflowError:  # further back than any date: nothing is that old
+                cutoff = None
+            if cutoff is None:
+                asks_where, queue_where, params = "asked_at > ?", "added_at > ?", (latest,)
+            else:
+                asks_where = "(asked_at <= ? OR asked_at > ?)"
+                queue_where = "(added_at <= ? OR added_at > ?)"
+                params = (cutoff, latest)
+        with store._lock:
+            store._asks_purged_at = float(store._clock())
+            with store._tx() as conn:
+                for table in ("pages", "captures"):
+                    conn.execute(
+                        f"UPDATE {table} SET ask_id = NULL "
+                        f"WHERE ask_id IN (SELECT id FROM asks WHERE {asks_where})",
+                        params,
+                    )
+                removed = max(
+                    0, int(conn.execute(f"DELETE FROM asks WHERE {asks_where}", params).rowcount)
                 )
-            cursor = conn.execute("DELETE FROM asks WHERE asked_at <= ?", (cutoff,))
-            conn.execute(
-                "UPDATE queue SET question = NULL WHERE question IS NOT NULL AND added_at <= ?",
-                (cutoff,),
-            )
-            return max(0, int(cursor.rowcount))
+                cleared = conn.execute(
+                    f"UPDATE queue SET question = NULL WHERE question IS NOT NULL AND {queue_where}",
+                    params,
+                ).rowcount
+            if removed or cleared > 0:
+                store._truncate_wal()
+        return removed
 
     def get(self, ask_id: int) -> dict[str, Any] | None:
-        """``dict(id, asked_at, tool, question)`` of one ask, or None when it is not on record."""
+        """``dict(id, asked_at, tool, question)`` of one ask, or None when it is not on record.
+
+        An ask older than the retention is not on record, even before the
+        hourly purge has deleted it.
+        """
+        wanted = _whole_number(ask_id, "ask_id")
+        kept = self._kept()
+        if kept is None:
+            return None
         rows = self._store._query(
-            "SELECT id, asked_at, tool, question FROM asks WHERE id = ?",
-            (_whole_number(ask_id, "ask_id"),),
+            "SELECT id, asked_at, tool, question FROM asks "
+            "WHERE id = ? AND asked_at > ? AND asked_at <= ?",
+            (wanted, *kept),
         )
         return dict(rows[0]) if rows else None
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        """The newest asks first, at most ``limit`` (for the operator's review)."""
+        """The newest asks first, at most ``limit`` (for the operator's review); never expired ones."""
         if _whole_number(limit, "limit") <= 0:
             return []
+        kept = self._kept()
+        if kept is None:
+            return []
         rows = self._store._query(
-            "SELECT id, asked_at, tool, question FROM asks ORDER BY asked_at DESC, id DESC LIMIT ?",
-            (min(int(limit), 10000),),
+            "SELECT id, asked_at, tool, question FROM asks WHERE asked_at > ? AND asked_at <= ? "
+            "ORDER BY asked_at DESC, id DESC LIMIT ?",
+            (*kept, min(int(limit), 10000)),
         )
         return [dict(row) for row in rows]
 
     def count(self) -> int:
-        """How many asks are on record."""
-        return int(self._store._query("SELECT COUNT(*) AS n FROM asks")[0]["n"])
+        """How many asks are on record (never counting expired ones)."""
+        kept = self._kept()
+        if kept is None:
+            return 0
+        rows = self._store._query(
+            "SELECT COUNT(*) AS n FROM asks WHERE asked_at > ? AND asked_at <= ?", kept
+        )
+        return int(rows[0]["n"])
+
+    def _kept(self) -> tuple[str, str] | None:
+        """``(after, until)``: asks stamped in ``after < asked_at <= until`` are kept; None: none are.
+
+        Runs the hourly retention purge first (``Store._keep_asks_fresh``).
+        """
+        self._store._keep_asks_fresh()
+        return self._store._kept_window()
 
 
 # --------------------------------------------------------------------- store
@@ -732,7 +853,8 @@ class Store:
 
     Opening a store creates or migrates the schema (a version-2 file is
     upgraded in place: question text moves from pages and sightings to
-    ``asks``) and then purges asks older than the retention. A file written by
+    ``asks``) and then purges asks older than the retention (again at least
+    hourly while it stays open, see ``Asks.purge``). A file written by
     a newer pastsearch (a higher schema version) raises ``RuntimeError``.
     External WARC roots are not looked at when the store opens.
     """
@@ -750,6 +872,7 @@ class Store:
         )
         self._conn.row_factory = sqlite3.Row
         self.asks = Asks(self)
+        self._asks_purged_at: float | None = None  # store clock of the last retention purge
         try:
             with self._lock:
                 self._conn.execute("PRAGMA journal_mode=WAL")
@@ -858,6 +981,63 @@ class Store:
     def _query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(sql, tuple(params)).fetchall()
+
+    def _keep_asks_fresh(self) -> None:
+        """Run the asks retention purge when the last one is an hour old, or the clock stepped back.
+
+        Called before every read or write of question text, so a store that
+        stays open for months (``serve``) still forgets questions on time. A
+        purge that fails on a busy or locked database is logged and tried
+        again an hour later; the readers hide expired questions meanwhile.
+        """
+        last = self._asks_purged_at
+        if last is not None and 0.0 <= float(self._clock()) - last < _ASKS_PURGE_INTERVAL:
+            return
+        try:
+            self.asks.purge()
+        except sqlite3.OperationalError as exc:
+            log.warning("pastsearch: the hourly purge of expired questions failed: %r", exc)
+
+    def _kept_window(self) -> tuple[str, str] | None:
+        """``(after, until)`` ISO times of the question text kept now; None when none is (retention 0).
+
+        Kept means stamped after the retention cut-off and at most a minute in
+        the future (``Asks.purge`` forgets the rest).
+        """
+        days = self.asks.retention_days
+        if days <= 0:
+            return None
+        now = self._now()
+        until = to_iso(now + timedelta(seconds=_CACHE_CLOCK_SKEW))
+        try:
+            after = to_iso(now - timedelta(days=days))
+        except OverflowError:
+            after = ""
+        return after or "", until or ""
+
+    def _truncate_wal(self) -> None:
+        """Checkpoint the write-ahead log and cut it to 0 bytes; never raises.
+
+        ``secure_delete`` zeroes deleted rows in the database file, but the
+        WAL keeps the old page images (with the deleted text) until it is
+        overwritten. A TRUNCATE checkpoint copies every frame back and empties
+        the file. It waits for readers up to the busy time-out; if it still
+        cannot finish, a warning says so and the text leaves the WAL at a
+        later checkpoint. Skipped inside an open transaction.
+        """
+        with self._lock:
+            if self._closed or self._conn.in_transaction:
+                return
+            try:
+                row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error as exc:
+                log.warning("pastsearch: the store's WAL checkpoint failed: %r", exc)
+                return
+        if row is not None and row[0]:
+            log.warning(
+                "pastsearch: the store's WAL could not be emptied after a purge (a reader was "
+                "busy); purged text stays in its -wal file until the next checkpoint"
+            )
 
     def _replay_url(self, row: sqlite3.Row) -> str | None:
         """The local pywb link for a page with a WARC record in our day files, else the archive's own.
@@ -1113,6 +1293,8 @@ class Store:
         useful: float | None,
     ) -> tuple[int, bool]:
         """The one write path of ``add_page`` and ``add_indexed_page`` (see those)."""
+        if question is not None or ask_id is not None:
+            self._keep_asks_fresh()  # an expired ask is never linked
         now = self._now()
         body_text = text or ""
         has_body = raw is not None or external is not None
@@ -1443,8 +1625,10 @@ class Store:
         through the registered roots: the relative part may not leave the root
         (``..``, an absolute path or a drive raise ``ValueError``), an unknown
         root or one no longer inside ``cfg.external_warc_roots`` raises
-        ``ValueError``, and a root whose folder has gone raises
-        ``ExternalRootMissing``. WARC and ARC records are both read.
+        ``StoredRecordUnreadable`` (a ``ValueError`` of kind ``internal``
+        whose message names no folder), and a root whose folder has gone
+        raises ``ExternalRootMissing``. No record at the offset raises
+        ``StoredRecordUnreadable`` too. WARC and ARC records are both read.
         """
         text = os.fspath(warc_path)
         if not isinstance(text, str):
@@ -1471,12 +1655,13 @@ class Store:
         """The folder of a registered root that is still configured; ValueError otherwise."""
         row = conn.execute("SELECT path FROM warc_roots WHERE id = ?", (root_id,)).fetchone()
         if row is None:
-            raise ValueError(f"no external WARC root is registered as @{root_id}")
+            raise StoredRecordUnreadable(f"no external WARC root is registered as @{root_id}")
         folder = Path(row[0])
         if not self._configured_root(folder):
-            raise ValueError(
-                f"external WARC root @{root_id} ({folder}) is no longer inside "
-                "cfg.external_warc_roots"
+            # The folder is not named: this text can reach a caller (envelope).
+            raise StoredRecordUnreadable(
+                f"external WARC root @{root_id} is no longer inside cfg.external_warc_roots",
+                path=str(folder),
             )
         return folder
 
@@ -1594,21 +1779,37 @@ class Store:
         ``links_for``, ``locate``, ``has_digest``, ``stats``, ...) returns the
         purged rows.
 
-        Returns ``dict(pages, captures, links, warc_records_orphaned)``. The
-        WARC bytes are not removed: each record stays in its gzip day file
-        (rewriting a day file would move every offset after it and break
-        pywb's index), but nothing points at it any more;
+        Rows that only name a URL go too, so nothing the store holds still
+        points at it: frontier queue rows (with any question on them) whose
+        URL matches, asked as ``match(url, None)`` because a queued URL has no
+        capture yet, and cached remote answers (``cache_get``) whose key or
+        JSON holds an ``http(s)://`` address that matches, also asked with
+        None (a cached answer is cheap to fetch again; a missed one would keep
+        serving the excluded address).
+
+        Returns ``dict(pages, captures, links, warc_records_orphaned, queue,
+        cache_rows)``. The WARC bytes are not removed: each record stays in
+        its gzip day file (rewriting a day file would move every offset after
+        it and break pywb's index), but nothing points at it any more;
         ``warc_records_orphaned`` counts those records. A purged row whose
         record lies in an external file is not counted there, because that
         file belongs to the operator's collection and is never touched.
 
         Everything happens in one write transaction: if ``match`` raises,
-        nothing is deleted and the exception propagates. ``match`` must not
+        nothing is deleted and the exception propagates. Afterwards the
+        write-ahead log is emptied (see ``Asks.purge``). ``match`` must not
         write to the store. A ``match`` that is not callable raises ``ValueError``.
         """
         if not callable(match):
             raise ValueError("purge: match must be a callable (url, capture_ts) -> bool")
-        counts = {"pages": 0, "captures": 0, "links": 0, "warc_records_orphaned": 0}
+        counts = {
+            "pages": 0,
+            "captures": 0,
+            "links": 0,
+            "warc_records_orphaned": 0,
+            "queue": 0,
+            "cache_rows": 0,
+        }
         with self._tx() as conn:
             doomed: list[int] = []
             orphaned = 0
@@ -1645,6 +1846,30 @@ class Store:
                     f"DELETE FROM captures WHERE rowid IN ({marks})", chunk
                 ).rowcount
             counts["warc_records_orphaned"] = orphaned
+            queued = [
+                str(row["url"])
+                for row in conn.execute("SELECT url FROM queue ORDER BY rowid").fetchall()
+                if match(row["url"], None)
+            ]
+            cached = [
+                str(row["query_key"])
+                for row in conn.execute(
+                    "SELECT query_key, json FROM cdx_cache ORDER BY query_key"
+                ).fetchall()
+                if any(match(url, None) for url in _addresses_in(row["query_key"], row["json"]))
+            ]
+            for table, column, doomed_keys, name in (
+                ("queue", "url", queued, "queue"),
+                ("cdx_cache", "query_key", cached, "cache_rows"),
+            ):
+                for start in range(0, len(doomed_keys), _CHUNK):
+                    chunk = doomed_keys[start : start + _CHUNK]
+                    marks = ",".join("?" * len(chunk))
+                    counts[name] += conn.execute(
+                        f"DELETE FROM {table} WHERE {column} IN ({marks})", chunk
+                    ).rowcount
+        if any(counts.values()):
+            self._truncate_wal()
         return counts
 
     def search_fts(
@@ -1826,6 +2051,8 @@ class Store:
             if when is None:
                 raise ValueError(f"enqueue: not a date: {when_ts!r}")
         asked = (_one_line(question) or None) if self.asks.retention_days > 0 else None
+        if asked is not None:
+            self._keep_asks_fresh()
         with self._tx() as conn:
             cursor = conn.execute(
                 "INSERT INTO queue(url, host, reason, score, depth, added_at, state, when_ts, "
@@ -1851,13 +2078,21 @@ class Store:
         return False
 
     def next_queued(self, limit: int = 1) -> list[dict[str, Any]]:
-        """The waiting URLs, highest score first, then the oldest; their state is not changed."""
+        """The waiting URLs, highest score first, then the oldest; their state is not changed.
+
+        ``question`` is None once the row is older than the asks retention,
+        even before the hourly purge has cleared it.
+        """
         if limit <= 0:
             return []
+        self._keep_asks_fresh()
+        kept = self._kept_window()
+        after, until = kept if kept is not None else ("9999", "")  # retention 0: no question
         rows = self._query(
-            "SELECT url, host, reason, score, depth, added_at, state, when_ts, question, note "
+            "SELECT url, host, reason, score, depth, added_at, state, when_ts, "
+            "CASE WHEN added_at > ? AND added_at <= ? THEN question END AS question, note "
             "FROM queue WHERE state = 'queued' ORDER BY score DESC, added_at, rowid LIMIT ?",
-            (int(limit),),
+            (after, until, int(limit)),
         )
         return [dict(row) for row in rows]
 
@@ -1951,6 +2186,34 @@ class Store:
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 (key, json.dumps(value, ensure_ascii=False)),
             )
+
+    def meta_max(self, key: str, value: int) -> int:
+        """Raise the whole number stored under ``key`` to ``value`` if it is lower; returns it.
+
+        Read and written in one transaction, so two processes never lower it.
+        A stored value that is not a whole number counts as 0. A ``value``
+        that is not a whole number >= 0 (a bool, a float, text) raises
+        ``ValueError``. Used for floors that must never go down, such as the
+        number of entries the exclusion ledger is known to hold.
+        """
+        number = _whole_number(value, f"meta_max: {key}")
+        if number < 0:
+            raise ValueError(f"meta_max: {key} must be >= 0, got {number}")
+        with self._tx() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            try:
+                held = json.loads(row["value"]) if row is not None and row["value"] else 0
+            except ValueError:
+                held = 0
+            if isinstance(held, bool) or not isinstance(held, int):
+                held = 0
+            if number > held:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (key, json.dumps(number)),
+                )
+                held = number
+            return held
 
     # ----------------------------------------------------------------- stats
 

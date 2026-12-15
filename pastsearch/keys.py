@@ -31,8 +31,9 @@ with id 0. It is compared in constant time and never stored.
 This module must never store or log a token in clear, a question or any other
 query text, an IP address or prefix, or the HMAC key; it holds no payment
 logic and makes no network request. No column in its database is meant for
-query text or addresses, and ``meter`` refuses a route that carries a query
-string.
+query text or addresses, ``meter`` and ``check_limits`` accept only a route
+named in a fixed list (``ROUTES``, or the list the server passes), never a
+request path, and no error message repeats the value it refuses.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,6 +63,7 @@ __all__ = [
     "MIN_OPERATOR_TOKEN_CHARS",
     "OPERATOR_PLAN",
     "OPERATOR_TOKEN_ID",
+    "ROUTES",
     "TOKEN_BYTES",
     "KeyStore",
     "TokenInfo",
@@ -111,6 +113,40 @@ CREATE TABLE IF NOT EXISTS usage (
 """
 
 _COUNTERS: tuple[str, ...] = ("results", "tokens_in", "tokens_out", "upstream_requests")
+
+# The routes and MCP tools that are limited and metered (DESIGN section 4): the
+# HTTP routes by path, the MCP endpoint, and each MCP tool as "mcp:<tool>". The
+# list is fixed so that text a caller wrote (a question, a URL, a host) can never
+# ride into keys.db inside a route; a server with other routes passes its own
+# list to KeyStore(routes=...).
+ROUTES: frozenset[str] = frozenset(
+    {
+        "/healthz",
+        "/mcp",
+        "/v1/cards",
+        "/v1/chat/completions",
+        "/v1/coverage",
+        "/v1/fetch",
+        "/v1/history",
+        "/v1/host_as_of",
+        "/v1/related",
+        "/v1/search",
+        "/v1/search_past",
+        "/v1/terms",
+        "/v1/timeline",
+        "/v1/tombstones/version",
+        "/v1/trails",
+        "/v1/verify",
+        "/v1/voices",
+        "mcp:ask_past",
+        "mcp:fetch",
+        "mcp:history",
+        "mcp:host_as_of",
+        "mcp:search",
+        "mcp:search_past",
+        "mcp:verify_answer",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -177,6 +213,8 @@ class KeyStore:
     a shorter one than ``MIN_OPERATOR_TOKEN_CHARS`` is refused.
     ``max_anonymous_callers`` bounds the IP-prefix pseudonyms tracked at once;
     past it, the least recently seen is forgotten (with its counts).
+    ``routes`` is the fixed list of route names ``meter`` and ``check_limits``
+    accept (None: ``ROUTES``); each must be a valid route name.
 
     Bad arguments raise ValueError. One KeyStore may be shared by many threads.
     Several processes (the server and the CLI) may share the file. Limits are
@@ -191,6 +229,7 @@ class KeyStore:
         operator_token: str | None = None,
         *,
         max_anonymous_callers: int = 100_000,
+        routes: Iterable[str] | None = None,
     ) -> None:
         if not isinstance(path, str | os.PathLike):
             raise ValueError(f"path must be a file path, got {path!r}")
@@ -206,6 +245,7 @@ class KeyStore:
                 f"got {max_anonymous_callers!r}"
             )
         self._plans = _check_plans(plans)
+        self._routes = _check_routes(routes)
         self._operator_digest = _operator_digest(operator_token)
         self._clock = clock
         self._max_anonymous = max_anonymous_callers
@@ -216,6 +256,11 @@ class KeyStore:
         self._ip_key_day: str | None = None
         self._token_windows: dict[tuple[int, str], _Window] = {}
         self._anonymous_windows: OrderedDict[bytes, _Window] = OrderedDict()
+        # Yesterday's key and windows, kept for one minute after the rotation so
+        # a caller's last minute before midnight still counts after it.
+        self._previous_ip_key: bytes | None = None
+        self._previous_windows: dict[bytes, _Window] = {}
+        self._rotated_at = 0.0
 
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -354,19 +399,21 @@ class KeyStore:
         ``retry_after_s`` is 0 when allowed, else the whole seconds (rounded
         up, at least 1) until a call would be allowed: when the oldest call in
         the minute leaves it, or the next UTC midnight when the day is spent,
-        whichever is later. The limits cover all routes together; ``route`` is
-        checked like ``meter``'s. A ``token_info`` that is not a TokenInfo or
-        None, a ``client_ip`` that is not text or None, or a bad route raise
+        whichever is later. The minute window of an anonymous caller carries
+        over the UTC midnight at which its pseudonym changes (its day count
+        does not). The limits cover all routes together; ``route`` is checked
+        like ``meter``'s. A ``token_info`` that is not a TokenInfo or None, a
+        ``client_ip`` that is not text or None, or a bad route raise
         ValueError.
         """
         _check_token_info(token_info)
         _check_client_ip(client_ip)
-        _check_route(route)
+        self._check_route(route)
         per_minute, per_day = self._limits_for(token_info)
         now = self._now()
         day = _utc_day(now)
         with self._limit_lock:
-            self._rotate_ip_key(day)
+            self._rotate_ip_key(day, now)
             if per_minute == 0 and per_day == 0:
                 return True, 0  # unlimited: nothing to remember
             window = self._window_for(token_info, client_ip)
@@ -383,9 +430,9 @@ class KeyStore:
         hold addresses. A ``client_ip`` that is not text or None raises ValueError.
         """
         _check_client_ip(client_ip)
-        day = _utc_day(self._now())
+        now = self._now()
         with self._limit_lock:
-            self._rotate_ip_key(day)
+            self._rotate_ip_key(_utc_day(now), now)
             return self._pseudonym(client_ip).hex()
 
     def _limits_for(self, token_info: TokenInfo | None) -> tuple[int, int]:
@@ -393,16 +440,31 @@ class KeyStore:
         limits = self._plans.get(plan) or self._plans[ANONYMOUS_PLAN]
         return limits["per_minute"], limits["per_day"]
 
-    def _rotate_ip_key(self, day: str) -> None:
-        """Replace the IP key when the UTC day changed (caller holds the limit lock)."""
+    def _rotate_ip_key(self, day: str, now: float) -> None:
+        """Replace the IP key when the UTC day changed (caller holds the limit lock).
+
+        The old key and its windows are kept for ``WINDOW_SECONDS`` more, in
+        memory only, so ``_window_for`` can carry a caller's last minute over
+        midnight; then both are dropped and yesterday's pseudonyms can never
+        match again.
+        """
         if day != self._ip_key_day:
+            if self._ip_key_day is not None:
+                self._previous_ip_key = self._ip_key
+                self._previous_windows = dict(self._anonymous_windows)
             self._ip_key = secrets.token_bytes(_IP_KEY_BYTES)
             self._ip_key_day = day
-            # Yesterday's pseudonyms can never match again.
+            self._rotated_at = now
             self._anonymous_windows.clear()
+        elif self._previous_ip_key is not None and not (
+            0.0 <= now - self._rotated_at < WINDOW_SECONDS
+        ):
+            self._previous_ip_key = None
+            self._previous_windows = {}
 
-    def _pseudonym(self, client_ip: str | None) -> bytes:
-        return hmac.new(self._ip_key, _prefix_bytes(client_ip), hashlib.sha256).digest()
+    def _pseudonym(self, client_ip: str | None, key: bytes | None = None) -> bytes:
+        secret = self._ip_key if key is None else key
+        return hmac.new(secret, _prefix_bytes(client_ip), hashlib.sha256).digest()
 
     def _window_for(self, token_info: TokenInfo | None, client_ip: str | None) -> _Window:
         """The window of this caller, created on first sight (caller holds the limit lock)."""
@@ -416,6 +478,12 @@ class KeyStore:
         window = self._anonymous_windows.get(pseudonym)
         if window is None:
             window = self._anonymous_windows[pseudonym] = _Window()
+            if self._previous_ip_key is not None:
+                # Just after midnight: the calls of the last minute still count.
+                before = self._pseudonym(client_ip, self._previous_ip_key)
+                old = self._previous_windows.pop(before, None)
+                if old is not None:
+                    window.recent = deque(old.recent)
             while len(self._anonymous_windows) > self._max_anonymous:
                 self._anonymous_windows.popitem(last=False)
         else:
@@ -440,14 +508,15 @@ class KeyStore:
         token (all anonymous callers in one total). ``results`` is how many
         results were returned, ``tokens_in``/``tokens_out`` the librarian's
         model tokens, ``upstream_requests`` the requests this server sent to
-        archives for the call. ``route`` names the route or tool
-        (``/v1/search_past``, ``mcp:search_past``): 1 to 200 printable ASCII
-        characters with no space, ``?`` or ``#``, so no query text can ride in
-        it. Counts are whole numbers from 0 to 2**31. Anything else raises
-        ValueError, and nothing is counted.
+        archives for the call. ``route`` names the route or tool, never the
+        request path: it must be one of this store's routes (``ROUTES`` by
+        default: ``/v1/search_past``, ``mcp:search_past``, ...), so no text a
+        caller wrote can ride in it. Counts are whole numbers from 0 to 2**31.
+        Anything else raises ValueError (whose message never repeats the
+        refused route), and nothing is counted.
         """
         _check_token_info(token_info)
-        _check_route(route)
+        self._check_route(route)
         counts = {
             "results": results,
             "tokens_in": tokens_in,
@@ -519,6 +588,15 @@ class KeyStore:
     def _now(self) -> float:
         return float(self._clock())
 
+    def _check_route(self, route: object) -> None:
+        """ValueError unless ``route`` is one of this store's route names; never echoes it."""
+        _check_route_shape(route)
+        if route not in self._routes:
+            raise ValueError(
+                "route is not one of this server's routes (keys.ROUTES or KeyStore(routes=...)); "
+                "pass the route's name, never the request path"
+            )
+
 
 # ------------------------------------------------------------ module helpers
 
@@ -587,28 +665,42 @@ def _check_label(label: object) -> str:
     return label
 
 
-def _check_route(route: object) -> None:
-    if (
-        not isinstance(route, str)
-        or not 1 <= len(route) <= MAX_ROUTE_CHARS
-        or not route.isascii()
-        or not route.isprintable()
-        or any(ch in route for ch in " ?#")
-    ):
-        raise ValueError(
-            f"route must be 1 to {MAX_ROUTE_CHARS} printable ASCII characters with no space, "
-            f"'?' or '#' (never a query string), got {route!r}"
-        )
+def _check_route_shape(route: object) -> None:
+    """ValueError unless ``route`` looks like a route name; the message names the fault only."""
+    if not isinstance(route, str):
+        raise ValueError(f"route must be text, got a {type(route).__name__}")
+    if not 1 <= len(route) <= MAX_ROUTE_CHARS:
+        raise ValueError(f"route must be 1 to {MAX_ROUTE_CHARS} characters long")
+    if not route.isascii() or not route.isprintable():
+        raise ValueError("route must be printable ASCII")
+    if any(ch in route for ch in " ?#"):
+        raise ValueError("route holds a space, '?' or '#': pass the route's name, never a query")
+
+
+def _check_routes(routes: object) -> frozenset[str]:
+    """The route names a KeyStore accepts: ``ROUTES`` for None, else each checked; ValueError."""
+    if routes is None:
+        return ROUTES
+    if isinstance(routes, str | bytes) or not isinstance(routes, Iterable):
+        raise ValueError("routes must be a list of route names")
+    names = list(routes)
+    for name in names:
+        _check_route_shape(name)
+    if not names:
+        raise ValueError("routes must name at least one route")
+    return frozenset(names)
 
 
 def _check_token_info(token_info: object) -> None:
     if token_info is not None and not isinstance(token_info, TokenInfo):
-        raise ValueError(f"token_info must be a TokenInfo or None, got {token_info!r}")
+        raise ValueError(
+            f"token_info must be a TokenInfo or None, got a {type(token_info).__name__}"
+        )
 
 
 def _check_client_ip(client_ip: object) -> None:
     if client_ip is not None and not isinstance(client_ip, str):
-        raise ValueError(f"client_ip must be text or None, got {client_ip!r}")
+        raise ValueError(f"client_ip must be text or None, got a {type(client_ip).__name__}")
 
 
 def _prefix_bytes(client_ip: str | None) -> bytes:

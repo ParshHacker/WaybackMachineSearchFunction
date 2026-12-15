@@ -257,3 +257,50 @@ def test_check_startup_reports_an_unknown_mode(cfg: Config) -> None:
 def test_check_startup_refuses_a_non_boolean_token_flag(cfg: Config, value: object) -> None:
     with pytest.raises(ValueError):
         check_startup(cfg, value)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"host": "attacker.example.com:8000"},  # DNS rebinding: the page's own name
+        {"host": "attacker.example.com:8000", "origin": "http://attacker.example.com:8000"},
+        [(b"host", b"127.0.0.1:8000"), (b"origin", b"https://attacker.example.net")],
+        {"Host": "127.0.0.1:8000", "Origin": "null"},  # a sandboxed or file:// page
+        {"Host": "localhost.example.org"},
+        {"Host": "127.0.0.1:8000:9"},
+        {"Host": "127.0.0.1@example.com"},
+        [("Host", "127.0.0.1"), ("Host", "example.com")],  # every Host must be loopback
+        {"Host": "127.0.0.1", "Origin": "http://127.0.0.1.example.com"},
+        {"Host": "127.0.0.1", "Origin": "http://user@127.0.0.1"},
+        {"Host": None},
+    ],
+)
+def test_a_foreign_host_or_origin_is_shared_without_the_token(
+    local_cfg: Config, headers: object
+) -> None:
+    assert request_mode(local_cfg, headers, "127.0.0.1", False) == SHARED  # type: ignore[arg-type]
+    # The operator's token still grants local mode (no forwarding header).
+    assert request_mode(local_cfg, headers, "127.0.0.1", True) == LOCAL  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Host": "localhost"},
+        {"Host": "LOCALHOST:8000"},
+        {"Host": "127.0.0.1"},
+        {"Host": "127.1.2.3:80"},
+        {"Host": "[::1]:8000", "Origin": "http://[::1]:8000"},
+        {"Host": "localhost:8000", "Origin": "https://localhost"},
+        [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://127.0.0.1:8000")],
+    ],
+)
+def test_a_request_addressed_to_this_machine_stays_local(
+    local_cfg: Config, headers: object
+) -> None:
+    assert request_mode(local_cfg, headers, "127.0.0.1", False) == LOCAL  # type: ignore[arg-type]
+    assert request_mode(local_cfg, headers, "203.0.113.7", False) == SHARED  # type: ignore[arg-type]

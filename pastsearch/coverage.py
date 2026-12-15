@@ -83,6 +83,8 @@ MAX_TEXT_CHARS = 300
 
 _LANE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}")
 _KIND_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# A freshness key with this prefix may hold one level of counts (by_reason, by_origin).
+_BREAKDOWN_PREFIX = "by_"
 # Wording that states absence as non-existence: "did not exist", "didn't exist",
 # "never existed", "does not even exist", "no longer exists", "non-existent".
 _NON_EXISTENCE_RE = re.compile(
@@ -212,6 +214,16 @@ def _sorted_keys(value: Any) -> Any:
     if isinstance(value, list):
         return [_sorted_keys(item) for item in value]
     return value
+
+
+def _breakdown(value: Mapping[Any, Any], what: str) -> dict[str, int]:
+    """A ``by_*`` freshness value: short lower-case keys to counts, copied with sorted keys."""
+    out: dict[str, int] = {}
+    for name in sorted(value, key=str):
+        if not isinstance(name, str) or not _KIND_RE.fullmatch(name):
+            raise ValueError(f"a key of {what} is a short lower-case identifier, got {name!r}")
+        out[name] = _count(value[name], f"{what} {name}")
+    return out
 
 
 def _thin_text(n: int) -> str:
@@ -608,10 +620,14 @@ class Coverage:
         """Record the exclusion ledger's version and how fresh it is.
 
         ``version`` is a non-empty string or a whole number of at least 0.
-        ``freshness`` is one line of text, a flat mapping of short lower-case
-        keys (``updated``, ``origin``, ...) to strings, numbers or None (copied
-        with sorted keys), or None when unknown. Text must not state absence as
-        non-existence. The latest call wins. Bad values raise ``ValueError``.
+        ``freshness`` is one line of text, a mapping of short lower-case keys
+        (``updated``, ``origin``, ...) to strings, numbers or None (copied with
+        sorted keys), or None when unknown. A key starting with ``by_`` may
+        instead hold one level of counts (short lower-case keys to whole
+        numbers of at least 0), as ``ExclusionLedger.freshness()`` gives
+        ``by_reason`` and ``by_origin``, so that call's result goes in as it
+        is. Text must not state absence as non-existence. The latest call
+        wins. Bad values raise ``ValueError``.
         """
         if isinstance(version, bool):
             raise ValueError("version must be a string or a whole number, not a bool")
@@ -635,7 +651,9 @@ class Coverage:
                         f"a freshness key is a short lower-case identifier, got {key!r}"
                     )
                 value = freshness[key]
-                if isinstance(value, str):
+                if key.startswith(_BREAKDOWN_PREFIX) and isinstance(value, Mapping):
+                    value = _breakdown(value, f"freshness {key}")
+                elif isinstance(value, str):
                     value = _clean_text(value, f"freshness {key}")
                 elif isinstance(value, float) and not math.isfinite(value):
                     raise ValueError(f"freshness {key} must be finite")
@@ -787,6 +805,13 @@ def _remote_line(remote: object) -> str | None:
     return f"Remote requests: {used} used, {left} left undone{listed}."
 
 
+def _breakdown_text(value: Mapping[Any, Any], what: str) -> str:
+    """``(observed 1, operator 2)``: the non-zero counts of a ``by_*`` value, or ``(none)``."""
+    counts = _breakdown(value, what)
+    shown = [f"{name} {count}" for name, count in counts.items() if count]
+    return f"({', '.join(shown) or 'none'})"
+
+
 def _exclusions_line(exclusions: object) -> str | None:
     if exclusions is None:
         return None
@@ -805,8 +830,11 @@ def _exclusions_line(exclusions: object) -> str | None:
         parts = []
         for key in sorted(freshness, key=str):
             value = freshness[key]
+            if isinstance(key, str) and key.startswith(_BREAKDOWN_PREFIX):
+                if isinstance(value, Mapping):
+                    value = _breakdown_text(value, f"exclusions freshness {key}")
             if isinstance(value, Mapping | list):
-                raise ValueError("exclusions freshness must be flat")
+                raise ValueError("exclusions freshness must be flat, but for by_* counts")
             text = _one_line(f"{key} {'unknown' if value is None else value}")
             _refuse_non_existence(text, "exclusions freshness")
             parts.append(text)

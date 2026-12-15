@@ -21,7 +21,7 @@ from pastsearch.licences import (
     scrub_identifiers,
     serve_shared_allowed,
 )
-from pastsearch.models import SOURCES, Page
+from pastsearch.models import SOURCES, Hit, Page
 
 ALL_SOURCE_IDS = (
     "live",
@@ -399,3 +399,85 @@ def test_scrub_accepts_a_dataclass_and_rejects_other_input() -> None:
 def test_module_exports_are_present() -> None:
     for name in licences.__all__:
         assert hasattr(licences, name), name
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+def _hit(lane: str, source: str = "wayback", **fields: Any) -> Hit:
+    page_fields = {k: fields.pop(k) for k in ("n_users", "lanes") if k in fields}
+    page = Page(url="http://example.com/a", host="", source=source, **page_fields)
+    return Hit(page=page, lane=lane, **fields)
+
+
+def test_a_delicious_lane_hit_on_a_wayback_page_is_not_served_or_exported() -> None:
+    hit = _hit("delicious", evidence_date="2006-03-01", evidence_basis="bookmark",
+               evidence_count=12)  # fmt: skip
+    assert hit.to_dict()["lanes"] == ["wayback"]  # the page alone would pass
+    assert lane_allowed("delicious", "shared") == (False, "licence")
+    for row in (hit, hit.to_dict()):
+        assert gate([row], "serve_shared") == []
+        assert gate([row], "export") == []
+        assert gate([row], "serve_local") == [row]
+
+
+@pytest.mark.parametrize("lane", ["hn", "searxng", "no-such-lane"])
+def test_a_hit_from_any_refused_lane_is_refused_in_shared_mode(lane: str) -> None:
+    hit = _hit(lane)
+    assert gate([hit], "serve_shared") == [] and gate([hit.to_dict()], "serve_shared") == []
+
+
+def test_hit_objects_are_gated_through_their_page() -> None:
+    fine = _hit("wayback")
+    assert gate([fine], "serve_shared") == [fine]  # before: dropped, a Hit has no .source
+    assert gate([fine.to_dict()], "serve_shared") == [fine.to_dict()]
+    hidden = _hit("wayback", source="delicious")
+    assert gate([fine, hidden], "serve_shared") == [fine]
+    merged = _hit("wayback", lanes=["wayback", "hn"])
+    assert gate([merged], "serve_shared") == []
+
+
+def test_delicious_fields_mark_a_row_as_delicious_whatever_its_lane() -> None:
+    counted = _hit("wayback", n_users=37)
+    bookmarked = _hit("wayback", evidence_date="2006", evidence_basis="bookmark")
+    listed = _hit("wayback", evidence_date="2006", evidence_basis="listing")
+    for row in (counted, counted.to_dict(), bookmarked, bookmarked.to_dict()):
+        assert gate([row], "serve_shared") == []
+    assert gate([listed], "serve_shared") == [listed]
+    assert (
+        gate([{"url": "http://example.com/", "source": "wayback", "lane": ""}], "serve_shared")
+        == []
+    )
+
+
+def test_scrub_drops_plural_and_other_common_person_keys() -> None:
+    row = {
+        "dc:creator": "someone",
+        "owner": "someone",
+        "owner_id": 9,
+        "creator": "someone",
+        "first_name": "A",
+        "last_name": "B",
+        "user_ids": [1],
+        "users": ["someone"],
+        "authors": ["someone"],
+        "name": "a site name",
+        "title": "kept",
+    }
+    assert scrub_identifiers(row) == {"name": "a site name", "title": "kept"}
+
+
+def test_scrub_drops_author_tags_held_as_values() -> None:
+    hn = {
+        "author": "someuser",
+        "_tags": ["story", "author_someuser", "story_1", "AUTHOR_other"],
+        "_highlightResult": {"author": {"value": "someuser"}, "title": {"value": "kept"}},
+        "title": "kept",
+    }
+    clean = scrub_identifiers(hn)
+    assert clean == {
+        "_tags": ["story", "story_1"],
+        "_highlightResult": {"title": {"value": "kept"}},
+        "title": "kept",
+    }
+    assert "someuser" not in json.dumps(clean)

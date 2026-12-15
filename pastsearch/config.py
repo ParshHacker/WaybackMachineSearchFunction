@@ -697,7 +697,11 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ValueError(f"{path}: not valid YAML: {exc}") from exc
+        # Only where, never PyYAML's own text: it quotes the offending line, which
+        # may hold a secret pasted there by mistake. Not chained, for the same reason.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        raise ValueError(f"{path}: not valid YAML{where}") from None
     if data is None:
         return {}
     if not isinstance(data, dict):

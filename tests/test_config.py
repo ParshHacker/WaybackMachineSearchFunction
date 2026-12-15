@@ -1216,3 +1216,25 @@ def test_secrets_in_yaml_are_refused_without_echoing_them(
     assert key in message
     assert "PASTSEARCH_TOKEN" in message and "PASTSEARCH_LEDGER_KEY" in message
     _assert_no_secret(message)
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'token: "Zq9secret-value-that-must-stay-hidden\n',  # the closing quote is missing
+        "ledger_key: Zq9secret-value-that-must-stay-hidden: 0123\n",  # ": " inside the value
+        "\ttoken: Zq9secret-value-that-must-stay-hidden\n",  # a tab before the key
+        "depth_limit: 1\nledger_key: [Zq9secret-value-that-must-stay-hidden\n",
+    ],
+)
+def test_a_yaml_syntax_error_never_quotes_the_file(tmp_path: Path, text: str) -> None:
+    path = write_yaml(tmp_path, text)
+    with pytest.raises(ValueError) as caught:
+        load_config(path, env={})
+    message = str(caught.value)
+    assert "Zq9secret" not in message
+    assert str(path) in message and "line" in message
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__

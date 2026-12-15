@@ -14,10 +14,19 @@ pastsearch runs in one of two modes (DESIGN section 2, invariant 6), named by
     may be switched off.
 
 A server configured as "local" still serves a request in "local" mode only
-when that request carries no proxy header and either comes from a loopback
-address or presents the operator's own token (``request_mode``). Anything that
-arrived through a reverse proxy or a tunnel is "shared", so a proxy in front of
-127.0.0.1 can never turn a public deployment into a local one.
+when that request carries no proxy header and either presents the operator's
+own token, or comes from a loopback address and was addressed to this machine
+by name (a ``Host`` of ``localhost`` or a loopback address, and no ``Origin``
+or a loopback one) (``request_mode``). Anything that arrived through a reverse
+proxy is "shared", so a proxy in front of 127.0.0.1 can never turn a public
+deployment into a local one, and a web page the operator visits cannot reach
+local mode through the operator's browser (DNS rebinding sends its own name as
+``Host``; a cross-site request carries its own ``Origin``).
+
+Known limit: a plain TCP tunnel (``ssh -R``, socat, a stream proxy) adds no
+header, so a remote caller who also sends ``Host: 127.0.0.1`` through it looks
+exactly like the operator. Such a deployment must run in "shared" mode or set
+a token; the M1a decision that a loopback bind needs no token rests on this.
 
 This module works on plain values (a ``Config``, a header mapping or list of
 pairs, a client address and a boolean) so it can be used by the HTTP routes,
@@ -31,6 +40,7 @@ system or the network, or let a header grant anything: headers can only take
 from __future__ import annotations
 
 import ipaddress
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -77,6 +87,9 @@ _FORWARDING_SET = frozenset(FORWARDING_HEADERS)
 
 _IPV4_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+_PORT_RE = re.compile(r":[0-9]{1,5}")
+# An Origin header: scheme and authority only (RFC 6454), no user info or path.
+_ORIGIN_RE = re.compile(r"https?://([^/?#@\s]+)", re.IGNORECASE)
 
 PUBLIC_BIND_PROBLEM = "a public bind requires a token"
 LOCAL_BIND_PROBLEM = "local mode on a non-loopback bind requires a token"
@@ -171,19 +184,20 @@ def is_loopback_client(client_host: str | None) -> bool:
     return address in _IPV4_LOOPBACK
 
 
-def _header_names(headers: Mapping[Any, Any] | Iterable[Any]) -> list[str]:
-    """Every header name in ``headers``, lower case; ValueError on a shape that is not headers.
+def _header_items(headers: Mapping[Any, Any] | Iterable[Any]) -> list[tuple[str, str | None]]:
+    """Every ``(name, value)`` in ``headers``, names lower case; ValueError on a shape that is not headers.
 
     ``headers`` is a mapping of name to value (a dict, Starlette's ``Headers``)
     or an iterable of ``(name, value)`` pairs (an ASGI scope's raw headers).
-    Names may be text or bytes (bytes are read as latin-1, as HTTP does).
+    Names and values may be text or bytes (bytes are read as latin-1, as HTTP
+    does); a value that is neither comes back as None.
     """
     if headers is None or isinstance(headers, str | bytes):
         raise ValueError(
             f"headers must be a mapping or a list of (name, value) pairs, got {headers!r}"
         )
     if isinstance(headers, Mapping):
-        raw_names: Iterable[Any] = headers.keys()
+        raw: list[tuple[Any, Any]] = list(headers.items())
     else:
         try:
             items = list(headers)
@@ -191,19 +205,54 @@ def _header_names(headers: Mapping[Any, Any] | Iterable[Any]) -> list[str]:
             raise ValueError(
                 f"headers must be a mapping or a list of pairs, got {headers!r}"
             ) from exc
-        raw_names = []
+        raw = []
         for item in items:
             if not isinstance(item, tuple | list) or len(item) != 2:
                 raise ValueError(f"a header must be a (name, value) pair, got {item!r}")
-            raw_names.append(item[0])
-    names: list[str] = []
-    for name in raw_names:
+            raw.append((item[0], item[1]))
+    pairs: list[tuple[str, str | None]] = []
+    for name, value in raw:
         if isinstance(name, bytes):
             name = name.decode("latin-1")
         if not isinstance(name, str):
             raise ValueError(f"a header name must be text or bytes, got {name!r}")
-        names.append(name.strip().lower())
-    return names
+        if isinstance(value, bytes):
+            value = value.decode("latin-1")
+        pairs.append((name.strip().lower(), value if isinstance(value, str) else None))
+    return pairs
+
+
+def _loopback_authority(authority: str) -> bool:
+    """True for ``localhost`` or a loopback address, with an optional port (``[::1]:8000``)."""
+    text = authority.strip().lower()
+    if text.startswith("["):
+        close = text.find("]")
+        if close == -1:
+            return False
+        host, rest = text[: close + 1], text[close + 1 :]
+    else:
+        host, colon, port = text.partition(":")
+        rest = colon + port
+    if rest and _PORT_RE.fullmatch(rest) is None:
+        return False
+    return host == "localhost" or is_loopback_client(host)
+
+
+def _addressed_to_loopback(pairs: list[tuple[str, str | None]]) -> bool:
+    """True when every ``Host`` names this machine and every ``Origin`` is absent or this machine.
+
+    No ``Host`` at all counts as this machine (HTTP/1.0 sends none, and DNS
+    rebinding always sends one). ``Origin: null`` and any value that cannot be
+    read count as foreign.
+    """
+    for name, value in pairs:
+        if name == "host" and (value is None or not _loopback_authority(value)):
+            return False
+        if name == "origin":
+            found = _ORIGIN_RE.fullmatch(value.strip()) if value is not None else None
+            if found is None or not _loopback_authority(found.group(1)):
+                return False
+    return True
 
 
 def has_forwarding_headers(headers: Mapping[Any, Any] | Iterable[Any]) -> bool:
@@ -215,7 +264,7 @@ def has_forwarding_headers(headers: Mapping[Any, Any] | Iterable[Any]) -> bool:
     """
     return any(
         name in _FORWARDING_SET or name.startswith(_FORWARDING_PREFIX)
-        for name in _header_names(headers)
+        for name, _ in _header_items(headers)
     )
 
 
@@ -232,14 +281,19 @@ def request_mode(
     - ``cfg.mode`` is "local";
     - the request carries no proxy header (``has_forwarding_headers``), not
       even an empty one;
-    - ``client_host`` is a loopback address (``is_loopback_client``), or
-      ``is_operator`` is True, meaning the request presented the operator's own
-      token (checked by the caller, for example with ``KeyStore.authenticate``).
+    - either ``is_operator`` is True, meaning the request presented the
+      operator's own token (checked by the caller, for example with
+      ``KeyStore.authenticate``), or ``client_host`` is a loopback address
+      (``is_loopback_client``) and the request was addressed to this machine:
+      every ``Host`` header is ``localhost`` or a loopback address (any port),
+      and every ``Origin`` header, if there is one, is too.
 
     In every other case it is "shared". A missing ``client_host`` counts as not
-    loopback. The operator may therefore use local mode from another machine
-    on their own network with their token, and anything arriving through a
-    proxy is shared. ``cfg`` is a ``Config`` or anything with a ``mode``
+    loopback; a missing ``Host`` counts as this machine. The operator may
+    therefore use local mode from another machine on their own network with
+    their token, anything arriving through a proxy is shared, and a page in
+    the operator's browser (DNS rebinding, a cross-site form) is shared
+    without the token. ``cfg`` is a ``Config`` or anything with a ``mode``
     attribute. An unknown ``cfg.mode``, headers of the wrong shape, a
     ``client_host`` that is neither text nor None, or an ``is_operator`` that
     is not a bool raise ValueError.
@@ -248,11 +302,14 @@ def request_mode(
     capabilities(configured)  # refuses an unknown mode
     if not isinstance(is_operator, bool):
         raise ValueError(f"is_operator must be True or False, got {is_operator!r}")
-    proxied = has_forwarding_headers(headers)  # checked first: bad headers raise in any mode
+    pairs = _header_items(headers)  # read first: bad headers raise in any mode
+    proxied = has_forwarding_headers(pairs)
     loopback = is_loopback_client(client_host)
     if configured != LOCAL or proxied:
         return SHARED
-    return LOCAL if (loopback or is_operator) else SHARED
+    if is_operator:
+        return LOCAL
+    return LOCAL if loopback and _addressed_to_loopback(pairs) else SHARED
 
 
 def check_startup(cfg: Any, tokens_configured: bool) -> list[str]:

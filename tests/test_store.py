@@ -1419,7 +1419,8 @@ def test_purge_removes_matching_rows_and_everything_that_points_at_them(
         return host_of(url) == "excluded.example.com"
 
     counts = store.purge(excluded)
-    assert counts == {"pages": 2, "captures": 2, "links": 3, "warc_records_orphaned": 1}
+    assert counts == {"pages": 2, "captures": 2, "links": 3, "warc_records_orphaned": 1,
+                      "queue": 0, "cache_rows": 0}  # fmt: skip
     assert ("http://kept.example.com/facts", "2009-03-03T00:00:00Z") in asked  # stored ISO form
     assert ("http://excluded.example.com/copy", "2009-04-04T00:00:00Z") in asked
 
@@ -1459,7 +1460,8 @@ def test_purge_by_capture_time_removes_only_the_matching_sighting(store: Store) 
     assert [hit.capture_ts for hit in in_2005] == ["2005-01-01T00:00:00Z"]
 
     counts = store.purge(lambda url, capture_ts: capture_ts is not None and capture_ts < "2006")
-    assert counts == {"pages": 0, "captures": 1, "links": 0, "warc_records_orphaned": 0}
+    assert counts == {"pages": 0, "captures": 1, "links": 0, "warc_records_orphaned": 0,
+                      "queue": 0, "cache_rows": 0}  # fmt: skip
     assert store.search_fts("homepage", date_from="2005", date_to="2005") == []
     found = store.find_capture("http://example.com/", "2005")
     assert found is not None and found.capture_ts == "2012-01-01T00:00:00Z"
@@ -1765,3 +1767,148 @@ def test_a_store_from_a_newer_pastsearch_is_refused(cfg: Config, clock: FakeCloc
         assert row == (str(SCHEMA_VERSION + 1),)
     finally:
         conn.close()
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+def test_purge_also_drops_excluded_urls_from_the_queue_and_the_cdx_cache(store: Store) -> None:
+    add(store, "http://excluded.example.com/p", "zebra", raw=b"<p>zebra</p>")
+    store.enqueue("http://excluded.example.com/p3", reason="model", score=0.9, depth=0,
+                  question="what did excluded say")  # fmt: skip
+    store.enqueue("http://kept.example.com/q", reason="model", score=0.5, depth=0)
+    excluded_rows = [
+        ["urlkey", "timestamp", "original"],
+        ["com,example,excluded)/p", "20090101000000", "http://excluded.example.com/p"],
+    ]
+    store.cache_put("cdx:http://excluded.example.com/p", excluded_rows)
+    store.cache_put("cdx:kept", [{"original": "http://kept.example.com/q", "timestamp": "2009"}])
+    store.cache_put("cdx:empty", [])
+    store.cache_put("cdx:http://excluded.example.com/other", [])  # named in the key only
+    asked: list[tuple[str, str | None]] = []
+
+    def excluded(url: str, capture_ts: str | None) -> bool:
+        asked.append((url, capture_ts))
+        return host_of(url) == "excluded.example.com"
+
+    counts = store.purge(excluded)
+    assert counts == {
+        "pages": 1,
+        "captures": 0,
+        "links": 0,
+        "warc_records_orphaned": 1,
+        "queue": 1,
+        "cache_rows": 2,
+    }
+    assert ("http://excluded.example.com/p3", None) in asked  # a queued URL has no capture yet
+    assert store.cache_get("cdx:http://excluded.example.com/other", 7) is None
+    assert [row["url"] for row in store.next_queued(10)] == ["http://kept.example.com/q"]
+    assert store.cache_get("cdx:http://excluded.example.com/p", 7) is None
+    assert store.cache_get("cdx:kept", 7) is not None
+    assert store.cache_get("cdx:empty", 7) == []
+    assert _count(store, "SELECT COUNT(*) FROM queue WHERE question IS NOT NULL") == 0
+    assert store.purge(excluded) == dict.fromkeys(counts, 0)
+
+
+def test_asks_expire_while_the_store_stays_open(store: Store, clock: FakeClock) -> None:
+    ask = store.asks.record("a private question", tool="search_past")
+    assert ask is not None
+    store.enqueue("http://q.example.com/", reason="model", score=0.5, depth=0,
+                  question="a private question")  # fmt: skip
+    clock.advance(29 * DAY)
+    assert store.asks.count() == 1 and store.asks.get(ask) is not None
+    clock.advance(16 * DAY)  # 45 days, and the store was never reopened
+    assert store.asks.count() == 0
+    assert store.asks.get(ask) is None and store.asks.recent() == []
+    assert store.next_queued()[0]["question"] is None
+    assert store.stats()["asks"] == 0
+    # The rows are gone from the file too, not only hidden from the readers.
+    assert _count(store, "SELECT COUNT(*) FROM asks") == 0
+    assert _count(store, "SELECT COUNT(*) FROM queue WHERE question IS NOT NULL") == 0
+
+
+def test_an_expired_question_is_hidden_before_the_hourly_purge_deletes_it(
+    store: Store, clock: FakeClock
+) -> None:
+    ask = store.asks.record("a private question", tool="search_past")
+    assert ask is not None
+    store.enqueue("http://q.example.com/", reason="model", score=0.5, depth=0,
+                  question="a private question")  # fmt: skip
+    clock.advance(30 * DAY - 600)  # ten minutes before it expires
+    assert store.asks.count() == 1  # this read ran the hourly purge, which kept it
+    clock.advance(1200)  # ten minutes after: expired, and the last purge was 20 minutes ago
+    assert store.asks.count() == 0 and store.asks.recent() == []
+    assert store.asks.get(ask) is None
+    assert store.next_queued()[0]["question"] is None
+    assert _count(store, "SELECT COUNT(*) FROM asks") == 1  # still in the file until the purge
+    clock.advance(3600)
+    assert store.asks.count() == 0
+    assert _count(store, "SELECT COUNT(*) FROM asks") == 0
+
+
+def test_a_purged_question_leaves_no_bytes_in_the_write_ahead_log(
+    cfg: Config, clock: FakeClock
+) -> None:
+    secret = "zz-purged-question-zz about my neighbour"
+    with Store(cfg, clock=clock) as store:
+        store.asks.record(secret, tool="search_past")
+        store.enqueue("http://q.example.com/", reason="model", score=0.5, depth=0, question=secret)
+        assert store.asks.purge(0) == 1
+        for suffix in ("", "-wal"):
+            stored = Path(f"{cfg.db_path}{suffix}")
+            if stored.exists():
+                assert b"zz-purged-question-zz" not in stored.read_bytes(), suffix
+
+
+def test_purge_zero_forgets_questions_stamped_in_the_future(store: Store, clock: FakeClock) -> None:
+    store.asks.record("asked while the clock ran an hour fast")
+    store.enqueue("http://q.example.com/", reason="model", score=0.5, depth=0,
+                  question="asked while the clock ran an hour fast")  # fmt: skip
+    clock.advance(-3600)  # an NTP correction, or a VM snapshot restored
+    assert store.asks.purge(0) == 1
+    assert store.asks.count() == 0
+    assert store.next_queued()[0]["question"] is None
+    # Even a stamp only seconds ahead (inside the retention purge's clock slack) goes.
+    store.asks.record("asked by a process whose clock runs a little fast")
+    store.enqueue("http://r.example.com/", reason="model", score=0.4, depth=0,
+                  question="asked by a process whose clock runs a little fast")  # fmt: skip
+    clock.advance(-30)
+    assert store.asks.purge(0) == 1
+    assert _count(store, "SELECT COUNT(*) FROM asks") == 0
+    assert _count(store, "SELECT COUNT(*) FROM queue WHERE question IS NOT NULL") == 0
+
+
+def test_the_retention_purge_forgets_questions_stamped_far_in_the_future(
+    store: Store, clock: FakeClock
+) -> None:
+    store.asks.record("asked while the clock ran a year fast")
+    clock.advance(-365 * DAY)
+    assert store.asks.purge() == 1  # more than a minute ahead of now: not to be trusted
+    store.asks.record("asked a few seconds ago by another process")
+    clock.advance(-30)
+    assert store.asks.purge() == 0  # within the clock-skew slack
+
+
+def test_meta_max_keeps_the_larger_whole_number(store: Store) -> None:
+    assert store.meta_max("ledger_entries", 3) == 3
+    assert store.meta_max("ledger_entries", 1) == 3
+    assert store.meta_max("ledger_entries", 5) == 5
+    assert store.meta_get("ledger_entries") == 5
+    for bad in (-1, 1.5, True, "2"):
+        with pytest.raises(ValueError):
+            store.meta_max("ledger_entries", bad)  # type: ignore[arg-type]
+
+
+def test_a_missing_warc_record_names_no_path(store: Store, cfg: Config) -> None:
+    from pastsearch import envelope
+
+    page_id, _ = add(store, "http://example.com/a", "zebra", raw=b"<p>zebra</p>")
+    loc = store.locate(sha1_b32(b"<p>zebra</p>"))
+    assert loc is not None
+    with pytest.raises(ValueError) as caught:
+        store.read_warc_record(loc["warc_path"], 10**6)
+    err = envelope.from_exception(caught.value)["error"]
+    assert err["kind"] == "internal"
+    for leak in (str(cfg.data_root), str(cfg.warc_root), "14.warc.gz", loc["warc_path"]):
+        assert leak not in err["message"], leak
+    assert str(cfg.warc_root) not in str(caught.value)

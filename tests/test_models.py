@@ -276,3 +276,23 @@ def test_hit_refuses_bad_values(overrides: dict[str, object]) -> None:
     values.update(overrides)
     with pytest.raises(ValueError):
         Hit(**values)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------- fixes from the M1a review
+
+
+def test_a_hit_never_carries_per_person_identifiers_in_extra() -> None:
+    from pastsearch import envelope
+
+    upstream = {"author": "someuser", "_tags": ["story", "author_someuser"], "points": 7}
+    hit = Hit(
+        page=Page(url="http://example.com/", host="", source="hn"),
+        lane="hn",
+        extra={"hn": upstream, "user_id": "u-123", "tags": ["retro"]},
+    )
+    assert hit.extra == {"hn": {"_tags": ["story"], "points": 7}, "tags": ["retro"]}
+    assert upstream["author"] == "someuser"  # the caller's dict is not changed
+    hit.extra["owner"] = "someuser"  # set after the Hit was made
+    text = json.dumps(envelope.ok({"results": [hit.to_dict()]}))
+    for leak in ("someuser", "u-123"):
+        assert leak not in text, leak
