@@ -1,0 +1,122 @@
+# url -> urlkey pairs for pastsearch.surt.urlkey_guess (CANONICALISER_VERSION "pastsearch-surt/1").
+#
+# DERIVED FROM DOCUMENTED BEHAVIOUR, NOT RECORDED FROM THE LIVE SERVICE.
+# Every key below was written by hand from the publicly documented behaviour of
+# SURT urlkeys in CDX files (and of the Google Safe Browsing canonicalisation
+# steps the Archive's canonicaliser is described as building on). No request
+# was made to any archive. Rules marked (uncertain) are the ones listed in the
+# docstring of pastsearch/surt.py whose Archive behaviour is unconfirmed; each
+# sits behind a named constant there.
+#
+# Reserved names only: example.com, example.org, example.net, 192.0.2.0/24
+# (TEST-NET-1) and 2001:db8::/32 (documentation).
+#
+# Format: one "url urlkey" pair per line, separated by whitespace. A line that
+# starts with "#" is a comment; "# rule: NAME" marks the group that covers one
+# rule, and tests/test_surt.py checks that every rule has a group.
+
+# rule: scheme
+http://example.com/                                     com,example)/
+https://example.com/                                    com,example)/
+HTTP://example.com/                                     com,example)/
+example.com/                                            com,example)/
+//example.com/                                          com,example)/
+
+# rule: host-case
+http://EXAMPLE.COM/                                     com,example)/
+http://Example.Org/                                     org,example)/
+
+# rule: host-reversal
+http://a.b.example.net/                                 net,example,b,a)/
+http://example.net/x                                    net,example)/x
+
+# rule: www
+http://www.example.com/                                 com,example)/
+http://www2.example.com/page                            com,example)/page
+http://www10.example.org/                               org,example)/
+http://wwwx.example.com/                                com,example,wwwx)/
+http://blog.www.example.com/                            com,example,www,blog)/
+
+# rule: ports
+http://example.com:80/                                  com,example)/
+https://example.com:443/                                com,example)/
+http://example.com:8080/                                com,example:8080)/
+https://example.com:80/                                 com,example:80)/
+http://example.com:443/                                 com,example:443)/
+http://example.com:/                                    com,example)/
+example.com:8080/x                                      com,example:8080)/x
+
+# rule: userinfo
+http://reader:pass@example.com/                         com,example)/
+
+# rule: empty-path
+http://example.com                                      com,example)/
+http://example.com?a=1                                  com,example)/?a=1
+
+# rule: path-case (uncertain)
+http://example.com/Path/To/Page.HTML                    com,example)/path/to/page.html
+http://Example.Org/About?Lang=EN                        org,example)/about?lang=en
+
+# rule: trailing-slash (uncertain)
+http://example.com/foo/                                 com,example)/foo
+http://example.com/foo/?b=2&a=1                         com,example)/foo?a=1&b=2
+
+# rule: dot-segments (uncertain)
+http://example.com/a/./b/../c                           com,example)/a/c
+http://example.com/a/b/..                               com,example)/a
+http://example.com/..                                   com,example)/
+
+# rule: slashes (uncertain)
+http://example.com//a///b                               com,example)/a/b
+
+# rule: query-order
+http://example.com/p?b=2&a=1                            com,example)/p?a=1&b=2
+http://example.com/p?a=2&b&a=1                          com,example)/p?a=1&a=2&b
+
+# rule: query-empty (uncertain)
+http://example.com/p?                                   com,example)/p
+http://example.com/p?&a=1&&b=2&                         com,example)/p?a=1&b=2
+
+# rule: fragment
+http://example.com/p#section                            com,example)/p
+http://example.com/p?a=1#frag?b=2                       com,example)/p?a=1
+
+# rule: percent-decoding (uncertain)
+http://example.com/%7Euser/                             com,example)/~user
+http://example.com/a%2Fb                                com,example)/a/b
+http://example.com/%41bc                                com,example)/abc
+http://example.com/%2541                                com,example)/a
+http://example.com/100%                                 com,example)/100%25
+http://example.com/a%20b                                com,example)/a%20b
+http://example.com/a%23b                                com,example)/a%23b
+http://example.com/p?q=a%26b                            com,example)/p?b&q=a
+http://example.com/café                                 com,example)/caf%c3%a9
+
+# rule: percent-case (uncertain)
+http://example.com/caf%C3%A9                            com,example)/caf%c3%a9
+http://example.com/%e2%80%99                            com,example)/%e2%80%99
+
+# rule: session-ids (uncertain)
+http://example.com/shop;jsessionid=0123456789ABCDEF     com,example)/shop
+http://example.com/p?jsessionid=abc&id=7                com,example)/p?id=7
+http://example.com/p?PHPSESSID=0123456789abcdef0123456789abcdef&id=7    com,example)/p?id=7
+http://example.com/p?sid=0123456789abcdef0123456789abcdef&id=7          com,example)/p?id=7
+http://example.com/p?sid=7                              com,example)/p?sid=7
+http://example.com/p?ASPSESSIONIDQQGGQGPA=ABCDEFGHIJKLMNOPQRSTUVWX&id=7 com,example)/p?id=7
+http://example.com/p?CFID=123&CFTOKEN=456&id=7          com,example)/p?id=7
+http://example.com/(S(abcdefghijklmnopqrstuvwx))/page.aspx              com,example)/page.aspx
+
+# rule: ip-hosts (uncertain)
+http://192.0.2.1/                                       192.0.2.1)/
+http://192.0.2.1:8080/x                                 192.0.2.1:8080)/x
+http://3221225985/                                      192.0.2.1)/
+http://0xC0.0x00.0x02.0x01/                             192.0.2.1)/
+http://0300.0.2.1/                                      192.0.2.1)/
+http://[2001:DB8::1]/                                   [2001:db8::1])/
+
+# rule: idna (uncertain)
+http://bücher.example.com/                              com,example,xn--bcher-kva)/
+
+# rule: host-dots (uncertain)
+http://example.com./                                    com,example)/
+http://.example..com/                                   com,example)/

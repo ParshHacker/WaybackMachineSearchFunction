@@ -3,14 +3,18 @@
 Everything pastsearch ever fetched ends up here, so that it is searchable
 offline and never fetched twice (brief section 7).
 
-SQLite (``cfg.db_path``)
+SQLite (``cfg.db_path``, schema version 3)
     ``pages`` (one row per distinct payload digest) with an FTS5 index over
     title and text, ``captures`` (other URLs and times at which a stored
     payload was seen), ``links`` (outlinks and blogroll links of each page),
     ``cdx_cache`` (remote answers with their fetch time), ``queue`` (the
-    snowball frontier), ``budget`` (the worker's daily spend, per UTC day) and
-    ``host_fetches`` (fetch attempts per host and UTC day) and ``meta`` (small
-    JSON values such as the last worker run).
+    snowball frontier), ``budget`` (the daily spend, per UTC day: CDX rows,
+    fetches and requests sent to the Archive), ``host_fetches`` (fetch
+    attempts per host and UTC day), ``asks`` (the questions callers asked,
+    kept ``cfg.asks_retention_days`` days), ``warc_roots`` (folders of WARC
+    and ARC files the operator downloaded, indexed where they lie) and
+    ``meta`` (small JSON values such as the last worker run). A version-2
+    file is migrated in place when it is opened.
 
 WARC (``cfg.warc_root / <source> / YYYY / MM / DD.warc.gz``)
     One ``response`` record per stored page, each its own gzip member, so a
@@ -18,12 +22,31 @@ WARC (``cfg.warc_root / <source> / YYYY / MM / DD.warc.gz``)
     directly (``wb-manager add <coll> <file>``). The day is the UTC day of
     writing; ``WARC-Date`` is the time of the original capture, which for a
     page fetched from the Wayback Machine is years before the day of writing.
-    Provenance rides in custom headers: ``X-Pastsearch-Question`` (the question
-    that caused the fetch), ``X-Pastsearch-Source`` (the lane the bytes came
-    from) and ``X-Pastsearch-Origin-Replay-URL`` (the archive's own replay link).
-    The payload is stored decoded, so ``Content-Encoding``,
+    Provenance rides in custom headers: ``X-Pastsearch-Source`` (the lane the
+    bytes came from) and ``X-Pastsearch-Origin-Replay-URL`` (the archive's own
+    replay link). The payload is stored decoded, so ``Content-Encoding``,
     ``Transfer-Encoding`` and ``Content-Length`` are dropped from the stored
     HTTP headers. A new day file starts with a ``warcinfo`` record.
+
+Questions (patron privacy, DESIGN section 2, invariant 9)
+    The question that caused a fetch is never written into a WARC file and
+    never stored on a page or sighting row. It goes to ``asks`` (see
+    ``Store.asks``), which keeps it for ``cfg.asks_retention_days`` days (0:
+    never recorded) and is purged when the store opens. Page and sighting rows
+    only point at it (``ask_id``), and the pointer is cleared when the ask is
+    purged. Records written before schema 3 may still carry an
+    ``X-Pastsearch-Question`` header: the day files are never rewritten.
+
+External WARC and ARC files (``cfg.external_warc_roots``)
+    Bulk collections the operator downloaded are indexed in place, never
+    copied: ``register_warc_root`` records a folder, ``add_indexed_page``
+    stores a page row whose ``warc_path`` is ``@<root id>/<relative path>``,
+    and ``read_warc_record`` reads the record from that file (WARC or ARC).
+
+This module must never write a question into a WARC file, never write to,
+move or delete a file under an external root, never read outside the WARC root
+or a configured external root through a stored path, and never make a network
+request.
 
 Concurrency
     One ``Store`` may be shared by many threads: every operation holds one
@@ -42,6 +65,7 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import os
 import re
 import sqlite3
@@ -50,7 +74,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -69,6 +93,9 @@ __all__ = [
     "ARCHIVE_SOURCES",
     "LINK_KINDS",
     "QUEUE_STATES",
+    "SCHEMA_VERSION",
+    "Asks",
+    "ExternalRootMissing",
     "Store",
     "fts_query",
     "read_warc_record_at",
@@ -77,115 +104,149 @@ __all__ = [
 QUEUE_STATES: tuple[str, ...] = ("queued", "done", "alive", "failed", "skipped")
 LINK_KINDS: tuple[str, ...] = ("outlink", "blogroll")
 
-SCHEMA_VERSION = 2  # 2: the captures and host_fetches tables
+# 2: the captures and host_fetches tables.
+# 3: asks (questions leave pages, captures and WARC headers), ask_id on pages and
+#    captures, budget.wayback_requests, warc_roots (external files indexed in place).
+SCHEMA_VERSION = 3
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS pages (
-    id INTEGER PRIMARY KEY,
-    url TEXT NOT NULL,
-    url_key TEXT NOT NULL,
-    host TEXT NOT NULL,
-    title TEXT,
-    text TEXT NOT NULL DEFAULT '',
-    capture_ts TEXT,
-    dateline TEXT,
-    date_basis TEXT NOT NULL DEFAULT 'unknown',
-    digest TEXT UNIQUE,
-    source TEXT NOT NULL,
-    warc_path TEXT,
-    warc_offset INTEGER,
-    question TEXT,
-    added_at TEXT NOT NULL,
-    depth INTEGER DEFAULT 0,
-    seeded INTEGER DEFAULT 0,
-    useful REAL,
-    origin_replay_url TEXT
-);
-CREATE INDEX IF NOT EXISTS pages_url_key ON pages(url_key);
-CREATE INDEX IF NOT EXISTS pages_host_added ON pages(host, added_at);
-CREATE INDEX IF NOT EXISTS pages_unseeded ON pages(seeded, id);
+# Every statement is safe to run again over an existing file (IF NOT EXISTS).
+# A version-2 file already has pages, captures and budget without the newer
+# columns: those are added by _ADDED_COLUMNS, and the indexes on them come after
+# (_LATE_INDEXES), so a migrated file and a new one end up with the same schema.
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    # The question column is never written since schema 3 (it is always NULL);
+    # it stays so a migrated file and a new one have the same columns.
+    """CREATE TABLE IF NOT EXISTS pages (
+        id INTEGER PRIMARY KEY,
+        url TEXT NOT NULL,
+        url_key TEXT NOT NULL,
+        host TEXT NOT NULL,
+        title TEXT,
+        text TEXT NOT NULL DEFAULT '',
+        capture_ts TEXT,
+        dateline TEXT,
+        date_basis TEXT NOT NULL DEFAULT 'unknown',
+        digest TEXT UNIQUE,
+        source TEXT NOT NULL,
+        warc_path TEXT,
+        warc_offset INTEGER,
+        question TEXT,
+        added_at TEXT NOT NULL,
+        depth INTEGER DEFAULT 0,
+        seeded INTEGER DEFAULT 0,
+        useful REAL,
+        origin_replay_url TEXT,
+        ask_id INTEGER
+    )""",
+    "CREATE INDEX IF NOT EXISTS pages_url_key ON pages(url_key)",
+    "CREATE INDEX IF NOT EXISTS pages_host_added ON pages(host, added_at)",
+    "CREATE INDEX IF NOT EXISTS pages_unseeded ON pages(seeded, id)",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+        title, text,
+        content='pages', content_rowid='id',
+        tokenize='porter unicode61 remove_diacritics 2'
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS pages_fts_ai AFTER INSERT ON pages BEGIN
+        INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS pages_fts_ad AFTER DELETE ON pages BEGIN
+        INSERT INTO pages_fts(pages_fts, rowid, title, text)
+            VALUES ('delete', old.id, old.title, old.text);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS pages_fts_au AFTER UPDATE OF title, text ON pages BEGIN
+        INSERT INTO pages_fts(pages_fts, rowid, title, text)
+            VALUES ('delete', old.id, old.title, old.text);
+        INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+    END""",
+    """CREATE TABLE IF NOT EXISTS links (
+        page_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        kind TEXT NOT NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS links_unique ON links(page_id, kind, url)",
+    """CREATE TABLE IF NOT EXISTS cdx_cache (
+        query_key TEXT PRIMARY KEY,
+        fetched_at REAL NOT NULL,
+        json TEXT NOT NULL
+    )""",
+    # queue.question is the one place question text stays outside asks: the
+    # frontier needs it. It follows the same retention (Asks.purge clears it).
+    """CREATE TABLE IF NOT EXISTS queue (
+        url TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        reason TEXT,
+        score REAL NOT NULL,
+        depth INTEGER NOT NULL DEFAULT 0,
+        added_at TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued',
+        when_ts TEXT,
+        question TEXT,
+        note TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS queue_next ON queue(state, score DESC, added_at)",
+    """CREATE TABLE IF NOT EXISTS budget (
+        day TEXT PRIMARY KEY,
+        cdx_rows INTEGER NOT NULL DEFAULT 0,
+        fetches INTEGER NOT NULL DEFAULT 0,
+        wayback_requests INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    )""",
+    # Other sightings of a stored payload: the same bytes at another URL or
+    # capture time. The page row keeps the body (and its one WARC record); these
+    # rows keep the evidence that the bytes also existed there and then. The
+    # question column is always NULL since schema 3, as on pages.
+    """CREATE TABLE IF NOT EXISTS captures (
+        page_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        url_key TEXT NOT NULL,
+        capture_ts TEXT,
+        source TEXT NOT NULL,
+        origin_replay_url TEXT,
+        question TEXT,
+        added_at TEXT NOT NULL,
+        ask_id INTEGER
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS captures_unique
+        ON captures(page_id, url_key, coalesce(capture_ts, ''))""",
+    "CREATE INDEX IF NOT EXISTS captures_url_key ON captures(url_key)",
+    # Fetch attempts per host and UTC day, whatever came of them (per_host_daily_cap).
+    """CREATE TABLE IF NOT EXISTS host_fetches (
+        day TEXT NOT NULL,
+        host TEXT NOT NULL,
+        fetches INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, host)
+    )""",
+    # The questions callers asked, for the operator's review (Store.asks). Ids
+    # are never reused, so a stale ask_id can never point at a newer question.
+    """CREATE TABLE IF NOT EXISTS asks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        asked_at TEXT NOT NULL,
+        tool TEXT,
+        question TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS asks_asked_at ON asks(asked_at)",
+    # Folders of WARC and ARC files indexed where they lie (register_warc_root).
+    """CREATE TABLE IF NOT EXISTS warc_roots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        path TEXT NOT NULL UNIQUE,
+        added_at TEXT NOT NULL
+    )""",
+)
 
-CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
-    title, text,
-    content='pages', content_rowid='id',
-    tokenize='porter unicode61 remove_diacritics 2'
-);
-CREATE TRIGGER IF NOT EXISTS pages_fts_ai AFTER INSERT ON pages BEGIN
-    INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
-END;
-CREATE TRIGGER IF NOT EXISTS pages_fts_ad AFTER DELETE ON pages BEGIN
-    INSERT INTO pages_fts(pages_fts, rowid, title, text)
-        VALUES ('delete', old.id, old.title, old.text);
-END;
-CREATE TRIGGER IF NOT EXISTS pages_fts_au AFTER UPDATE OF title, text ON pages BEGIN
-    INSERT INTO pages_fts(pages_fts, rowid, title, text)
-        VALUES ('delete', old.id, old.title, old.text);
-    INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
-END;
+# Columns a version-2 file lacks: (table, column, declaration).
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("pages", "ask_id", "INTEGER"),
+    ("captures", "ask_id", "INTEGER"),
+    ("budget", "wayback_requests", "INTEGER NOT NULL DEFAULT 0"),
+)
 
-CREATE TABLE IF NOT EXISTS links (
-    page_id INTEGER NOT NULL,
-    url TEXT NOT NULL,
-    kind TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS links_unique ON links(page_id, kind, url);
-
-CREATE TABLE IF NOT EXISTS cdx_cache (
-    query_key TEXT PRIMARY KEY,
-    fetched_at REAL NOT NULL,
-    json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS queue (
-    url TEXT PRIMARY KEY,
-    host TEXT NOT NULL,
-    reason TEXT,
-    score REAL NOT NULL,
-    depth INTEGER NOT NULL DEFAULT 0,
-    added_at TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'queued',
-    when_ts TEXT,
-    question TEXT,
-    note TEXT
-);
-CREATE INDEX IF NOT EXISTS queue_next ON queue(state, score DESC, added_at);
-
-CREATE TABLE IF NOT EXISTS budget (
-    day TEXT PRIMARY KEY,
-    cdx_rows INTEGER NOT NULL DEFAULT 0,
-    fetches INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-
--- Other sightings of a stored payload: the same bytes at another URL or capture
--- time. The page row keeps the body (and its one WARC record); these rows keep
--- the evidence that the bytes also existed there and then.
-CREATE TABLE IF NOT EXISTS captures (
-    page_id INTEGER NOT NULL,
-    url TEXT NOT NULL,
-    url_key TEXT NOT NULL,
-    capture_ts TEXT,
-    source TEXT NOT NULL,
-    origin_replay_url TEXT,
-    question TEXT,
-    added_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS captures_unique
-    ON captures(page_id, url_key, coalesce(capture_ts, ''));
-CREATE INDEX IF NOT EXISTS captures_url_key ON captures(url_key);
-
--- Fetch attempts per host and UTC day, whatever came of them (per_host_daily_cap).
-CREATE TABLE IF NOT EXISTS host_fetches (
-    day TEXT NOT NULL,
-    host TEXT NOT NULL,
-    fetches INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, host)
-);
-"""
+_LATE_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS pages_ask ON pages(ask_id)",
+    "CREATE INDEX IF NOT EXISTS captures_ask ON captures(ask_id)",
+)
 
 # Columns of a page row that become a Page.
 _PAGE_COLUMNS = (
@@ -205,8 +266,13 @@ _EFFECTIVE_DATE = (
 )
 
 # Sources whose bytes are an archive's capture: their capture time is a fact
-# from the archive and is never filled in with "now".
-ARCHIVE_SOURCES = frozenset({"wayback", "commoncrawl", "arquivo"})
+# from the archive and is never filled in with "now". "bulk" is a collection
+# the operator downloaded (Common Crawl, the GeoCities torrent, ...).
+ARCHIVE_SOURCES = frozenset({"wayback", "commoncrawl", "arquivo", "bulk"})
+
+# warc_path of a record in an external file: "@<root id>/<path relative to the root>".
+_EXTERNAL_PREFIX = "@"
+_EXTERNAL_RE = re.compile(r"@([0-9]+)/(.+)", re.DOTALL)
 
 # Meta key of the committed length of one WARC day file.
 _WARC_END_KEY = "warc_end:"
@@ -221,8 +287,18 @@ _DATE_ONLY_RE = re.compile(r"^[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?$|^[0-9]{6}(?:
 _MAX_QUERY_TOKENS = 64
 _CACHE_CLOCK_SKEW = 60.0  # seconds a cache row may seem to come from the future
 _MAX_HEADER_CHARS = 2000
+_MAX_TOOL_CHARS = 200
 _SNIPPET_TOKENS = 32
 _SNIPPET_FALLBACK_CHARS = 240
+_CHUNK = 500  # ids per "IN (...)" list, well below SQLite's variable limit
+
+
+class ExternalRootMissing(FileNotFoundError):
+    """The folder of a registered external WARC root is gone (an unplugged disk, a moved folder).
+
+    Raised when a record under it is read, never when the store opens: the rest
+    of the store keeps working, and the pages stay searchable.
+    """
 
 
 # ------------------------------------------------------------------ helpers
@@ -264,6 +340,77 @@ def _norm_digest(value: str | None) -> str | None:
     if text.lower().startswith("sha1:"):
         text = text[5:]
     return text.upper() or None
+
+
+def _safe_rel(value: object, what: str = "WARC path") -> PurePosixPath:
+    """A relative path that stays below its root, with forward slashes; else ValueError.
+
+    Checked as written, without resolving links: an absolute path, a ``..``
+    part, a drive or anything else with a ``:`` (``C:x``, ``C:\\x``), a UNC
+    path and an empty path are refused. Backslashes count as separators.
+    """
+    if not isinstance(value, str | os.PathLike):
+        raise ValueError(f"{what} must be a path, got {value!r}")
+    text = os.fspath(value)
+    if not isinstance(text, str):
+        raise ValueError(f"{what} must be text, got {value!r}")
+    rel = PurePosixPath(text.replace("\\", "/"))
+    if (
+        not rel.parts
+        or rel.is_absolute()
+        or text.startswith(("/", "\\"))
+        or any(part == ".." or ":" in part for part in rel.parts)
+    ):
+        raise ValueError(f"{what} leaves its root: {text!r}")
+    return rel
+
+
+def _whole_number(value: object, what: str) -> int:
+    """``value`` as an int when it is an integer type (``__index__``, not a bool); else ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a whole number, got {value!r}")
+    try:
+        return operator.index(value)  # type: ignore[arg-type]
+    except TypeError:
+        raise ValueError(f"{what} must be a whole number, got {value!r}") from None
+
+
+def _ask_question(question: object) -> str:
+    """A question cleaned to one line (at most 2000 characters); ValueError if none is left."""
+    if not isinstance(question, str):
+        raise ValueError(f"a question must be text, got {type(question).__name__}")
+    text = _one_line(question)
+    if not text:
+        raise ValueError("a question must not be blank")
+    return text
+
+
+def _ask_tool(tool: object) -> str | None:
+    """The tool name cleaned to one line (at most 200 characters); None when blank."""
+    if tool is None:
+        return None
+    if not isinstance(tool, str):
+        raise ValueError(f"a tool name must be text, got {type(tool).__name__}")
+    return _one_line(tool, _MAX_TOOL_CHARS) or None
+
+
+def _absolute(value: object, what: str) -> Path:
+    """An absolute, lexically normalised path (``..`` collapsed, links not followed); else ValueError."""
+    if not isinstance(value, str | os.PathLike):
+        raise ValueError(f"{what} must be a path, got {value!r}")
+    text = os.fspath(value)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{what} must not be empty")
+    return Path(os.path.abspath(os.path.expanduser(text.strip())))
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """True when ``path`` is ``root`` or lies below it, compared as written (case per the OS)."""
+    inner, outer = os.path.normcase(str(path)), os.path.normcase(str(root))
+    try:
+        return os.path.commonpath([inner, outer]) == outer
+    except ValueError:  # different drives on Windows
+        return False
 
 
 def _norm_dateline(value: object) -> str | None:
@@ -341,13 +488,18 @@ def read_warc_record_at(path: str | os.PathLike[str], offset: int) -> dict[str, 
     Returns ``dict(warc_headers, status, http_headers, body)``: the record
     headers as a dict, the HTTP status (0 when the record carries no HTTP
     response), the HTTP headers as a list of pairs and the payload with any
-    transfer or content encoding removed. ValueError when no record starts there.
+    transfer or content encoding removed. An ARC record is read as the WARC
+    record it converts to (warcio's ``arc2warc``), so its headers carry the
+    same names (``WARC-Target-URI``, ``WARC-Date``). The file may be gzipped
+    per record or plain. ValueError when no record starts there or the offset
+    is negative; OSError when the file cannot be read.
     """
+    offset = _whole_number(offset, "a WARC offset")
     if offset < 0:
         raise ValueError(f"negative WARC offset: {offset}")
     with open(path, "rb") as handle:
         handle.seek(offset)
-        iterator = ArchiveIterator(handle)
+        iterator = ArchiveIterator(handle, arc2warc=True)
         record = next(iter(iterator), None)
         if record is None:
             raise ValueError(f"no WARC record at offset {offset} of {path}")
@@ -446,6 +598,128 @@ class _Append:
     offset: int  # byte offset of the response record's gzip member
 
 
+@dataclass(frozen=True)
+class _External:
+    """Where a record of an external WARC or ARC file lies (``add_indexed_page``)."""
+
+    root_id: int
+    rel: str  # posix path relative to the root
+    offset: int
+
+    @property
+    def warc_path(self) -> str:
+        return f"{_EXTERNAL_PREFIX}{self.root_id}/{self.rel}"
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")]
+
+
+def _stored_version(conn: sqlite3.Connection) -> int | None:
+    """The schema version recorded in ``meta``, or None for a new (or unversioned) file."""
+    if "value" not in _columns(conn, "meta"):
+        return None
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if row is None:
+        return None
+    try:
+        return int(json.loads(row[0]))
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------- asks
+
+
+class Asks:
+    """The questions callers asked, kept for the operator's review and then forgotten.
+
+    Reached as ``Store.asks``. A question is recorded with the time it was
+    asked and, optionally, the tool that received it. It is kept for
+    ``cfg.asks_retention_days`` days; 0 means questions are never recorded.
+    Page and sighting rows point at an ask (``ask_id``), never hold its text,
+    and the pointer is cleared when the ask is purged. Questions never reach a
+    WARC file. Metering elsewhere counts requests, never this text.
+    """
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    @property
+    def retention_days(self) -> int:
+        """Days a question is kept (``cfg.asks_retention_days``); 0 means never recorded."""
+        return max(0, int(self._store.cfg.asks_retention_days))
+
+    def record(self, question: str, tool: str | None = None) -> int | None:
+        """Record a question; returns its id, or None (and nothing is stored) when retention is 0.
+
+        The text is cleaned to one line of at most 2000 characters and ``tool``
+        to at most 200. A question that is not text or is blank, or a tool name
+        that is not text, raises ``ValueError``.
+        """
+        text, tool_name = _ask_question(question), _ask_tool(tool)
+        if self.retention_days <= 0:
+            return None
+        store = self._store
+        with store._tx() as conn:
+            return store._insert_ask(conn, text, tool_name, store._now())
+
+    def purge(self, older_than_days: float | None = None) -> int:
+        """Delete asks at least ``older_than_days`` old (default: the retention); returns how many.
+
+        Page and sighting rows that pointed at a purged ask keep no pointer
+        (``ask_id`` becomes NULL), and question text on frontier queue rows
+        added before the same cut-off is cleared. ``older_than_days`` 0 purges
+        every ask. A negative, non-finite or non-numeric value raises
+        ``ValueError``. The store calls this with the retention when it opens.
+        """
+        days: object = self.retention_days if older_than_days is None else older_than_days
+        if isinstance(days, bool) or not isinstance(days, int | float):
+            raise ValueError(f"older_than_days must be a number, got {days!r}")
+        if not math.isfinite(days) or days < 0:
+            raise ValueError(f"older_than_days must be a finite number >= 0, got {days!r}")
+        store = self._store
+        try:
+            cutoff = to_iso(store._now() - timedelta(days=float(days)))
+        except OverflowError:  # further back than any date: nothing is that old
+            return 0
+        with store._tx() as conn:
+            for table in ("pages", "captures"):
+                conn.execute(
+                    f"UPDATE {table} SET ask_id = NULL "
+                    "WHERE ask_id IN (SELECT id FROM asks WHERE asked_at <= ?)",
+                    (cutoff,),
+                )
+            cursor = conn.execute("DELETE FROM asks WHERE asked_at <= ?", (cutoff,))
+            conn.execute(
+                "UPDATE queue SET question = NULL WHERE question IS NOT NULL AND added_at <= ?",
+                (cutoff,),
+            )
+            return max(0, int(cursor.rowcount))
+
+    def get(self, ask_id: int) -> dict[str, Any] | None:
+        """``dict(id, asked_at, tool, question)`` of one ask, or None when it is not on record."""
+        rows = self._store._query(
+            "SELECT id, asked_at, tool, question FROM asks WHERE id = ?",
+            (_whole_number(ask_id, "ask_id"),),
+        )
+        return dict(rows[0]) if rows else None
+
+    def recent(self, limit: int = 50) -> list[dict[str, Any]]:
+        """The newest asks first, at most ``limit`` (for the operator's review)."""
+        if _whole_number(limit, "limit") <= 0:
+            return []
+        rows = self._store._query(
+            "SELECT id, asked_at, tool, question FROM asks ORDER BY asked_at DESC, id DESC LIMIT ?",
+            (min(int(limit), 10000),),
+        )
+        return [dict(row) for row in rows]
+
+    def count(self) -> int:
+        """How many asks are on record."""
+        return int(self._store._query("SELECT COUNT(*) AS n FROM asks")[0]["n"])
+
+
 # --------------------------------------------------------------------- store
 
 
@@ -453,8 +727,14 @@ class Store:
     """The SQLite store and the WARC files. See the module docstring.
 
     ``clock`` returns Unix seconds; it decides the UTC day (WARC day files,
-    budgets, ``host_fetches_today``), ``added_at`` and the age of cache rows.
-    Tests pass a fake one.
+    budgets, ``host_fetches_today``), ``added_at``, ``asked_at`` and the age of
+    cache rows and asks. Tests pass a fake one.
+
+    Opening a store creates or migrates the schema (a version-2 file is
+    upgraded in place: question text moves from pages and sightings to
+    ``asks``) and then purges asks older than the retention. A file written by
+    a newer pastsearch (a higher schema version) raises ``RuntimeError``.
+    External WARC roots are not looked at when the store opens.
     """
 
     def __init__(self, cfg: Config, *, clock: Callable[[], float] = time.time) -> None:
@@ -469,14 +749,74 @@ class Store:
             str(cfg.db_path), timeout=30.0, check_same_thread=False, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute("PRAGMA busy_timeout=30000")
-            self._conn.executescript(_SCHEMA)
-            self._conn.execute(
+        self.asks = Asks(self)
+        try:
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                self._conn.execute("PRAGMA busy_timeout=30000")
+                # Deleted content (purged questions, purged pages) is overwritten
+                # with zeros instead of lingering in free pages of the file.
+                self._conn.execute("PRAGMA secure_delete=ON")
+                self._migrate()
+            self.asks.purge()
+        except BaseException:
+            self.close()
+            raise
+
+    def _migrate(self) -> None:
+        """Create the schema, or bring an older file up to ``SCHEMA_VERSION``, in one transaction."""
+        with self._tx() as conn:
+            found = _stored_version(conn)
+            if found is not None and found > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"the store at {self.cfg.db_path} has schema version {found}, newer than "
+                    f"this pastsearch understands ({SCHEMA_VERSION}); upgrade pastsearch"
+                )
+            for statement in _SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            for table, column, declaration in _ADDED_COLUMNS:
+                if column not in _columns(conn, table):
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            for statement in _LATE_INDEXES:
+                conn.execute(statement)
+            self._move_questions(conn)
+            conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (json.dumps(SCHEMA_VERSION),),
+            )
+
+    @staticmethod
+    def _move_questions(conn: sqlite3.Connection) -> None:
+        """Move question text left on page and sighting rows (a version-2 file) into ``asks``.
+
+        Each distinct (question, time added) becomes one ask, dated by the
+        row's ``added_at``; the row points at it and its question column is
+        emptied. The retention purge that follows the migration then forgets
+        the old ones. A blank question is just emptied.
+        """
+        made: dict[tuple[str, str], int] = {}
+        for table, key in (("pages", "id"), ("captures", "rowid")):
+            rows = conn.execute(
+                f"SELECT {key} AS rid, question, added_at FROM {table} WHERE question IS NOT NULL"
+            ).fetchall()
+            updates: list[tuple[int | None, int]] = []
+            for row in rows:
+                text = _one_line(row["question"])
+                ask: int | None = None
+                if text:
+                    pair = (text, str(row["added_at"]))
+                    if pair not in made:
+                        cursor = conn.execute(
+                            "INSERT INTO asks(asked_at, tool, question) VALUES (?, NULL, ?)",
+                            (pair[1], text),
+                        )
+                        made[pair] = int(cursor.lastrowid or 0)
+                    ask = made[pair]
+                updates.append((ask, int(row["rid"])))
+            conn.executemany(
+                f"UPDATE {table} SET ask_id = coalesce(ask_id, ?), question = NULL WHERE {key} = ?",
+                updates,
             )
 
     # ------------------------------------------------------------ lifecycle
@@ -520,8 +860,13 @@ class Store:
             return self._conn.execute(sql, tuple(params)).fetchall()
 
     def _replay_url(self, row: sqlite3.Row) -> str | None:
-        """The local pywb link for a page with a WARC record, else the archive's own link."""
-        if self.cfg.pywb_url and row["warc_path"]:
+        """The local pywb link for a page with a WARC record in our day files, else the archive's own.
+
+        A record in an external file (``@<root>/...``) is not in pywb's
+        collection, which indexes ``warc_root``, so it keeps the archive's link.
+        """
+        path = row["warc_path"]
+        if self.cfg.pywb_url and path and not str(path).startswith(_EXTERNAL_PREFIX):
             ts = to_ts14(row["capture_ts"]) if row["capture_ts"] else None
             stamp = f"{ts}/" if ts else ""
             return f"{self.cfg.pywb_url}/{self.cfg.pywb_collection}/{stamp}{row['url']}"
@@ -578,9 +923,10 @@ class Store:
     def has_digest(self, digest: str | None) -> bool:
         """True when the body with this payload digest is already stored (``sha1:`` prefix allowed).
 
-        Only a page whose bytes are in a WARC record counts: a text-only row that
-        carries an archive's digest (a search snippet) must not stop the fetch
-        of the body itself.
+        Only a page whose bytes are in a WARC record counts (one of the store's
+        day files, or an external WARC or ARC file indexed in place): a
+        text-only row that carries an archive's digest (a search snippet) must
+        not stop the fetch of the body itself.
         """
         key = _norm_digest(digest)
         if not key:
@@ -648,6 +994,7 @@ class Store:
         question: str | None = None,
         depth: int = 0,
         useful: float | None = None,
+        ask_id: int | None = None,
     ) -> tuple[int, bool]:
         """Store a page; returns ``(page id, created)``.
 
@@ -672,9 +1019,103 @@ class Store:
         (or ISO-8601 when it carries a time); an unreadable dateline, or one
         later than the capture's day, is dropped. A ``date_basis`` of
         ``unknown``, or one whose date is missing, is worked out again.
+
+        The question is never written into the WARC record or onto the row.
+        ``ask_id`` links the row (or the new sighting) to an ask already
+        recorded with ``asks.record``; an id that is not, or no longer, on
+        record links nothing. Without ``ask_id``, a ``question`` is recorded
+        as a new ask (when the retention allows) and linked; a caller that
+        stores several pages for one question should record it once and pass
+        ``ask_id``. A page row keeps the first ask it was linked to.
         """
+        return self._put_page(
+            page,
+            text,
+            raw=raw,
+            external=None,
+            http_status=http_status,
+            http_headers=http_headers,
+            outlinks=outlinks,
+            blogroll=blogroll,
+            question=question,
+            ask_id=ask_id,
+            depth=depth,
+            useful=useful,
+        )
+
+    def add_indexed_page(
+        self,
+        page: Page,
+        text: str,
+        *,
+        root_id: int,
+        rel_path: str | os.PathLike[str],
+        offset: int,
+        outlinks: Iterable[str] = (),
+        blogroll: Iterable[str] = (),
+        depth: int = 0,
+    ) -> tuple[int, bool]:
+        """Store a page whose record lies in an external WARC or ARC file; ``(page id, created)``.
+
+        Nothing is copied and no WARC record is written: the row's
+        ``warc_path`` is ``@<root_id>/<rel_path>`` (with forward slashes) and
+        its ``warc_offset`` is ``offset``, so ``read_warc_record`` reads the
+        record from the operator's own file. The digest, sighting and dating
+        rules are those of ``add_page`` with a body: a known payload becomes a
+        sighting, and a text-only row with the same digest is completed.
+
+        ``root_id`` must be a root registered with ``register_warc_root`` that
+        is still inside ``cfg.external_warc_roots``; ``rel_path`` must stay
+        below it (no ``..``, no absolute path, no drive); ``offset`` must be a
+        whole number >= 0; and ``page.capture_ts`` must be readable, because a
+        record in such a file always carries its capture time and "now" would
+        be a false one. Anything else raises ``ValueError``.
+        """
+        root = _whole_number(root_id, "root_id")
+        rel = _safe_rel(rel_path, "rel_path")
+        where = _whole_number(offset, "offset")
+        if where < 0:
+            raise ValueError(f"offset must be >= 0, got {where}")
+        if not page.capture_ts or to_iso(page.capture_ts) is None:  # type: ignore[arg-type]
+            raise ValueError(
+                "add_indexed_page: a record from a WARC or ARC file needs a readable "
+                f"capture_ts, got {page.capture_ts!r}"
+            )
+        return self._put_page(
+            page,
+            text,
+            raw=None,
+            external=_External(root_id=root, rel=rel.as_posix(), offset=where),
+            http_status=200,
+            http_headers=None,
+            outlinks=outlinks,
+            blogroll=blogroll,
+            question=None,
+            ask_id=None,
+            depth=depth,
+            useful=None,
+        )
+
+    def _put_page(
+        self,
+        page: Page,
+        text: str,
+        *,
+        raw: bytes | None,
+        external: _External | None,
+        http_status: int,
+        http_headers: list[tuple[str, str]] | None,
+        outlinks: Iterable[str],
+        blogroll: Iterable[str],
+        question: str | None,
+        ask_id: int | None,
+        depth: int,
+        useful: float | None,
+    ) -> tuple[int, bool]:
+        """The one write path of ``add_page`` and ``add_indexed_page`` (see those)."""
         now = self._now()
         body_text = text or ""
+        has_body = raw is not None or external is not None
         digest = _norm_digest(page.digest) or (sha1_b32(raw) if raw is not None else None)
         capture = to_iso(page.capture_ts) if page.capture_ts else None  # type: ignore[arg-type]
         if raw is not None and capture is None:
@@ -698,6 +1139,7 @@ class Store:
         ):
             basis = date_basis_for(dateline, capture)
         asked = _one_line(question) or None
+        wanted_ask = None if ask_id is None else _whole_number(ask_id, "ask_id")
         host = host_of(page.url) or (page.host or "").strip().lower()
         key = url_key(page.url)
         added_at = to_iso(now)
@@ -709,6 +1151,9 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             appended: _Append | None = None
             try:
+                if external is not None:
+                    self._root_folder(conn, external.root_id)  # known and still configured
+                ask = self._link_ask(conn, asked, wanted_ask, now)
                 if digest is not None:
                     existing = conn.execute(
                         "SELECT id, url, url_key, capture_ts, source, origin_replay_url, "
@@ -721,14 +1166,16 @@ class Store:
                         "warc_path FROM pages WHERE url_key = ? AND digest IS NULL AND text = ?",
                         (key, body_text),
                     ).fetchone()
-                upgrade = existing is not None and raw is not None and existing["warc_path"] is None
+                upgrade = existing is not None and has_body and existing["warc_path"] is None
                 if existing is not None and not upgrade:
                     self._record_sighting(
                         conn, existing, page.url, key, capture, page.source, page.replay_url,
-                        asked, added_at,
+                        ask, added_at,
                     )  # fmt: skip
                     result = (int(existing["id"]), False)
                 else:
+                    warc_path: str | None = None
+                    warc_offset: int | None = None
                     if raw is not None:
                         appended = self._append_warc(
                             conn,
@@ -737,9 +1184,11 @@ class Store:
                             capture=capture or to_iso(now) or "",
                             http_status=http_status,
                             http_headers=http_headers,
-                            question=asked,
                             now=now,
                         )
+                        warc_path, warc_offset = appended.rel, appended.offset
+                    elif external is not None:
+                        warc_path, warc_offset = external.warc_path, external.offset
                     values = (
                         page.url,
                         key,
@@ -751,9 +1200,8 @@ class Store:
                         basis,
                         digest,
                         page.source,
-                        appended.rel if appended else None,
-                        appended.offset if appended else None,
-                        asked,
+                        warc_path,
+                        warc_offset,
                     )
                     if upgrade:
                         assert existing is not None
@@ -762,9 +1210,9 @@ class Store:
                             "UPDATE pages SET url = ?, url_key = ?, host = ?, "
                             "title = coalesce(?, title), text = ?, capture_ts = ?, dateline = ?, "
                             "date_basis = ?, digest = ?, source = ?, warc_path = ?, "
-                            "warc_offset = ?, question = coalesce(question, ?), "
+                            "warc_offset = ?, ask_id = coalesce(ask_id, ?), "
                             "origin_replay_url = coalesce(?, origin_replay_url) WHERE id = ?",
-                            (*values, page.replay_url, page_id),
+                            (*values, ask, page.replay_url, page_id),
                         )
                         # The text-only row's own address and time stay on record.
                         self._record_sighting(
@@ -776,9 +1224,9 @@ class Store:
                         cursor = conn.execute(
                             "INSERT INTO pages(url, url_key, host, title, text, capture_ts, "
                             "dateline, date_basis, digest, source, warc_path, warc_offset, "
-                            "question, added_at, depth, seeded, useful, origin_replay_url) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-                            (*values, added_at, depth_value, useful_value, page.replay_url),
+                            "added_at, depth, seeded, useful, origin_replay_url, ask_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                            (*values, added_at, depth_value, useful_value, page.replay_url, ask),
                         )
                         page_id = int(cursor.lastrowid or 0)
                     self._insert_links(conn, page_id, outlinks, "outlink")
@@ -811,6 +1259,27 @@ class Store:
                 conn.execute("ROLLBACK")
             raise
 
+    def _insert_ask(
+        self, conn: sqlite3.Connection, question: str, tool: str | None, now: datetime
+    ) -> int:
+        """Insert one ask (inside the caller's transaction); returns its id."""
+        cursor = conn.execute(
+            "INSERT INTO asks(asked_at, tool, question) VALUES (?, ?, ?)",
+            (to_iso(now), tool, question),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def _link_ask(
+        self, conn: sqlite3.Connection, question: str | None, ask_id: int | None, now: datetime
+    ) -> int | None:
+        """The ask a new row points at: ``ask_id`` if on record, else a newly recorded question."""
+        if ask_id is not None:
+            found = conn.execute("SELECT 1 FROM asks WHERE id = ?", (ask_id,)).fetchone()
+            return ask_id if found else None
+        if question and self.asks.retention_days > 0:
+            return self._insert_ask(conn, question, None, now)
+        return None
+
     @staticmethod
     def _record_sighting(
         conn: sqlite3.Connection,
@@ -820,7 +1289,7 @@ class Store:
         capture: str | None,
         source: str,
         replay_url: str | None,
-        question: str | None,
+        ask_id: int | None,
         added_at: str | None,
     ) -> None:
         """Note that a stored payload was also seen at ``url`` and ``capture``."""
@@ -828,8 +1297,8 @@ class Store:
             return  # the row's own capture
         conn.execute(
             "INSERT OR IGNORE INTO captures(page_id, url, url_key, capture_ts, source, "
-            "origin_replay_url, question, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (int(existing["id"]), url, key, capture, source, replay_url, question, added_at),
+            "origin_replay_url, added_at, ask_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(existing["id"]), url, key, capture, source, replay_url, added_at, ask_id),
         )
 
     def _insert_links(
@@ -868,7 +1337,6 @@ class Store:
         capture: str,
         http_status: int,
         http_headers: list[tuple[str, str]] | None,
-        question: str | None,
         now: datetime,
     ) -> _Append:
         """Append one response record (its own gzip member) to today's day file for the source.
@@ -877,7 +1345,8 @@ class Store:
         processes from appending to the same file at once. The file is first
         cut back to its committed length (kept in ``meta`` in the same
         transaction), so a record torn by a crash or a kill, or written but
-        never committed, never sits between two good ones.
+        never committed, never sits between two good ones. The record carries
+        no question: it takes no question argument at all.
         """
         rel = PurePosixPath(
             page.source, f"{now.year:04d}", f"{now.month:02d}", f"{now.day:02d}.warc.gz"
@@ -917,8 +1386,6 @@ class Store:
                 "WARC-Date": capture,
                 "X-Pastsearch-Source": page.source,
             }
-            if question:
-                warc_headers["X-Pastsearch-Question"] = question
             origin = _one_line(page.replay_url)
             if origin:
                 warc_headers["X-Pastsearch-Origin-Replay-URL"] = origin
@@ -971,16 +1438,115 @@ class Store:
         ``cfg.warc_root`` and may not leave it; an absolute path is read as is.
         The check is on the path as written, not on where links lead, so a
         source folder that is a symlink (or a junction) to another disk works.
+
+        ``@<root id>/<relative path>`` (an indexed external file) is resolved
+        through the registered roots: the relative part may not leave the root
+        (``..``, an absolute path or a drive raise ``ValueError``), an unknown
+        root or one no longer inside ``cfg.external_warc_roots`` raises
+        ``ValueError``, and a root whose folder has gone raises
+        ``ExternalRootMissing``. WARC and ARC records are both read.
         """
-        candidate = Path(warc_path)
-        if candidate.is_absolute():
-            path = candidate
+        text = os.fspath(warc_path)
+        if not isinstance(text, str):
+            raise ValueError(f"a WARC path must be text, got {warc_path!r}")
+        if text.startswith(_EXTERNAL_PREFIX):
+            path = self._external_file(text)
+        elif Path(text).is_absolute():
+            path = Path(text)
         else:
-            rel = PurePosixPath(str(warc_path).replace("\\", "/"))
-            if rel.is_absolute() or any(part == ".." or ":" in part for part in rel.parts):
-                raise ValueError(f"WARC path leaves the WARC root: {warc_path}")
+            rel = _safe_rel(text, "WARC path")
             path = self.cfg.warc_root.joinpath(*rel.parts)
         return read_warc_record_at(path, int(warc_offset))
+
+    # ------------------------------------------------------- external roots
+
+    def _configured_root(self, folder: Path) -> bool:
+        """True when ``folder`` is one of ``cfg.external_warc_roots`` or lies inside one."""
+        return any(
+            _is_within(folder, _absolute(root, "external_warc_roots entry"))
+            for root in self.cfg.external_warc_roots
+        )
+
+    def _root_folder(self, conn: sqlite3.Connection, root_id: int) -> Path:
+        """The folder of a registered root that is still configured; ValueError otherwise."""
+        row = conn.execute("SELECT path FROM warc_roots WHERE id = ?", (root_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no external WARC root is registered as @{root_id}")
+        folder = Path(row[0])
+        if not self._configured_root(folder):
+            raise ValueError(
+                f"external WARC root @{root_id} ({folder}) is no longer inside "
+                "cfg.external_warc_roots"
+            )
+        return folder
+
+    def _external_file(self, warc_path: str) -> Path:
+        """The file an ``@<root id>/<relative path>`` names (see ``read_warc_record``)."""
+        found = _EXTERNAL_RE.fullmatch(warc_path)
+        if found is None:
+            raise ValueError(f"not an external WARC path (@<root id>/<path>): {warc_path!r}")
+        rel = _safe_rel(found.group(2), "external WARC path")
+        with self._lock:
+            folder = self._root_folder(self._conn, int(found.group(1)))
+        if not folder.is_dir():
+            raise ExternalRootMissing(
+                f"the folder of external WARC root @{found.group(1)} is gone: {folder} "
+                "(an unplugged disk or a moved folder?); its pages stay searchable, but "
+                "their records cannot be read until it is back"
+            )
+        return folder.joinpath(*rel.parts)
+
+    def register_warc_root(self, path: str | os.PathLike[str]) -> int:
+        """Record a folder of WARC or ARC files to index in place; returns its root id.
+
+        The folder must exist and be one of ``cfg.external_warc_roots`` or lie
+        inside one (compared as written, ``..`` collapsed, links not followed),
+        else ``ValueError``. Registering the same folder again returns the same
+        id. Nothing in the folder is read, copied or changed.
+        """
+        folder = _absolute(path, "an external WARC root")
+        if not self._configured_root(folder):
+            raise ValueError(
+                f"{folder} is not inside any of cfg.external_warc_roots; add it to the "
+                "configuration first"
+            )
+        if not folder.is_dir():
+            raise ValueError(f"external WARC root is not a folder: {folder}")
+        wanted = os.path.normcase(str(folder))
+        with self._tx() as conn:
+            for row in conn.execute("SELECT id, path FROM warc_roots"):
+                if os.path.normcase(str(row["path"])) == wanted:
+                    return int(row["id"])
+            cursor = conn.execute(
+                "INSERT INTO warc_roots(path, added_at) VALUES (?, ?)",
+                (str(folder), to_iso(self._now())),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def warc_roots(self) -> list[dict[str, Any]]:
+        """The registered external roots: ``dict(id, path, added_at, present, pages)`` each.
+
+        ``present`` says whether the folder is there now; ``pages`` counts the
+        page rows whose record lies under the root.
+        """
+        rows = self._query("SELECT id, path, added_at FROM warc_roots ORDER BY id")
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            prefix = f"{_EXTERNAL_PREFIX}{int(row['id'])}/"
+            pages = self._query(
+                "SELECT COUNT(*) AS n FROM pages WHERE substr(warc_path, 1, ?) = ?",
+                (len(prefix), prefix),
+            )
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "path": row["path"],
+                    "added_at": row["added_at"],
+                    "present": Path(row["path"]).is_dir(),
+                    "pages": int(pages[0]["n"]),
+                }
+            )
+        return out
 
     def locate(self, digest: str | None) -> dict[str, Any] | None:
         """Where the page with this digest lives: ``dict(id, warc_path, warc_offset)``, or None.
@@ -988,7 +1554,9 @@ class Store:
         ``Page`` carries the digest but not the row id, so this is how a caller
         holding a Page (from ``find_capture`` or ``search_fts``) reaches its
         text (``get_text(id)``) and its WARC record (``read_warc_record``).
-        ``warc_path`` and ``warc_offset`` are None for a text-only page.
+        ``warc_path`` and ``warc_offset`` are None for a text-only page; for a
+        page indexed in place, ``warc_path`` is ``@<root id>/<relative path>``,
+        which ``read_warc_record`` resolves.
         """
         key = _norm_digest(digest)
         if not key:
@@ -1013,6 +1581,71 @@ class Store:
         """The stored clean text of a page; '' when there is no such page."""
         rows = self._query("SELECT text FROM pages WHERE id = ?", (page_id,))
         return (rows[0]["text"] or "") if rows else ""
+
+    def purge(self, match: Callable[[str, str | None], bool]) -> dict[str, int]:
+        """Delete every stored row ``match(url, capture_ts)`` is true for; returns the counts.
+
+        A page row is purged when its own URL and capture time match: its
+        row, its full-text entry, its links and all its sightings go with it.
+        A sighting (the same bytes at another URL or time) that matches on its
+        own is purged alone, and the page it belongs to stays. ``capture_ts``
+        is the stored ISO-8601 text, or None. After a purge no read method
+        (``search_fts``, ``find_capture``, ``get_page``, ``get_text``,
+        ``links_for``, ``locate``, ``has_digest``, ``stats``, ...) returns the
+        purged rows.
+
+        Returns ``dict(pages, captures, links, warc_records_orphaned)``. The
+        WARC bytes are not removed: each record stays in its gzip day file
+        (rewriting a day file would move every offset after it and break
+        pywb's index), but nothing points at it any more;
+        ``warc_records_orphaned`` counts those records. A purged row whose
+        record lies in an external file is not counted there, because that
+        file belongs to the operator's collection and is never touched.
+
+        Everything happens in one write transaction: if ``match`` raises,
+        nothing is deleted and the exception propagates. ``match`` must not
+        write to the store. A ``match`` that is not callable raises ``ValueError``.
+        """
+        if not callable(match):
+            raise ValueError("purge: match must be a callable (url, capture_ts) -> bool")
+        counts = {"pages": 0, "captures": 0, "links": 0, "warc_records_orphaned": 0}
+        with self._tx() as conn:
+            doomed: list[int] = []
+            orphaned = 0
+            for row in conn.execute("SELECT id, url, capture_ts, warc_path FROM pages ORDER BY id"):
+                if match(row["url"], row["capture_ts"]):
+                    doomed.append(int(row["id"]))
+                    path = row["warc_path"]
+                    if path and not str(path).startswith(_EXTERNAL_PREFIX):
+                        orphaned += 1
+            gone = set(doomed)
+            sightings: list[int] = []
+            for row in conn.execute(
+                "SELECT rowid, page_id, url, capture_ts FROM captures ORDER BY rowid"
+            ):
+                if int(row["page_id"]) not in gone and match(row["url"], row["capture_ts"]):
+                    sightings.append(int(row["rowid"]))
+            for start in range(0, len(doomed), _CHUNK):
+                chunk = doomed[start : start + _CHUNK]
+                marks = ",".join("?" * len(chunk))
+                counts["links"] += conn.execute(
+                    f"DELETE FROM links WHERE page_id IN ({marks})", chunk
+                ).rowcount
+                counts["captures"] += conn.execute(
+                    f"DELETE FROM captures WHERE page_id IN ({marks})", chunk
+                ).rowcount
+                # The pages_fts_ad trigger removes each row's full-text entry.
+                counts["pages"] += conn.execute(
+                    f"DELETE FROM pages WHERE id IN ({marks})", chunk
+                ).rowcount
+            for start in range(0, len(sightings), _CHUNK):
+                chunk = sightings[start : start + _CHUNK]
+                marks = ",".join("?" * len(chunk))
+                counts["captures"] += conn.execute(
+                    f"DELETE FROM captures WHERE rowid IN ({marks})", chunk
+                ).rowcount
+            counts["warc_records_orphaned"] = orphaned
+        return counts
 
     def search_fts(
         self,
@@ -1176,6 +1809,10 @@ class Store:
         time and question, since those are what earned the score. A URL in any
         other state is left alone. ``when_ts`` (the time the caller wants a
         capture from) must be a readable date when given.
+
+        The question follows the asks retention: it is not stored at all when
+        ``cfg.asks_retention_days`` is 0, and ``asks.purge`` clears it from
+        rows added before its cut-off.
         """
         address = (url or "").strip()
         if not address:
@@ -1188,7 +1825,7 @@ class Store:
             when = to_iso(when_ts)  # type: ignore[arg-type]
             if when is None:
                 raise ValueError(f"enqueue: not a date: {when_ts!r}")
-        asked = _one_line(question) or None
+        asked = (_one_line(question) or None) if self.asks.retention_days > 0 else None
         with self._tx() as conn:
             cursor = conn.execute(
                 "INSERT INTO queue(url, host, reason, score, depth, added_at, state, when_ts, "
@@ -1243,29 +1880,60 @@ class Store:
 
     # ---------------------------------------------------------------- budget
 
-    def budget_spend(self, cdx_rows: int = 0, fetches: int = 0, day: object = None) -> None:
-        """Add to the worker's spend for a UTC day (today by default)."""
-        if cdx_rows < 0 or fetches < 0:
+    def budget_spend(
+        self,
+        cdx_rows: int = 0,
+        fetches: int = 0,
+        day: object = None,
+        *,
+        wayback_requests: int = 0,
+    ) -> None:
+        """Add to the spend for a UTC day (today by default).
+
+        ``cdx_rows`` and ``fetches`` are the worker's spend; ``wayback_requests``
+        counts every request sent to the Archive that day (CDX, timemap and
+        page fetches, from tools and worker together), against
+        ``cfg.daily_wayback_requests``. A negative or non-integer amount, or an
+        unreadable day, raises ``ValueError``.
+        """
+        amounts = [
+            _whole_number(value, f"budget_spend: {name}")
+            for name, value in (
+                ("cdx_rows", cdx_rows),
+                ("fetches", fetches),
+                ("wayback_requests", wayback_requests),
+            )
+        ]
+        if any(amount < 0 for amount in amounts):
             raise ValueError("budget_spend: amounts must not be negative")
         key = _day_text(day, self._now())
         with self._tx() as conn:
             conn.execute(
-                "INSERT INTO budget(day, cdx_rows, fetches) VALUES (?, ?, ?) "
+                "INSERT INTO budget(day, cdx_rows, fetches, wayback_requests) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(day) DO UPDATE SET cdx_rows = cdx_rows + excluded.cdx_rows, "
-                "fetches = fetches + excluded.fetches",
-                (key, int(cdx_rows), int(fetches)),
+                "fetches = fetches + excluded.fetches, "
+                "wayback_requests = wayback_requests + excluded.wayback_requests",
+                (key, *amounts),
             )
 
     def budget_remaining(self, day: object = None) -> dict[str, int]:
-        """What is left of the daily limits for a UTC day (today by default); never negative."""
+        """What is left of the daily limits for a UTC day (today by default); never negative.
+
+        ``dict(cdx_rows, fetches, wayback_requests)``: each configured daily
+        limit (``daily_cdx_rows``, ``daily_fetches``, ``daily_wayback_requests``)
+        minus that day's spend, at least 0.
+        """
         key = _day_text(day, self._now())
-        rows = self._query("SELECT cdx_rows, fetches FROM budget WHERE day = ?", (key,))
-        used_rows = int(rows[0]["cdx_rows"]) if rows else 0
-        used_fetches = int(rows[0]["fetches"]) if rows else 0
-        return {
-            "cdx_rows": max(0, int(self.cfg.daily_cdx_rows) - used_rows),
-            "fetches": max(0, int(self.cfg.daily_fetches) - used_fetches),
+        rows = self._query(
+            "SELECT cdx_rows, fetches, wayback_requests FROM budget WHERE day = ?", (key,)
+        )
+        used = dict(rows[0]) if rows else {}
+        limits = {
+            "cdx_rows": int(self.cfg.daily_cdx_rows),
+            "fetches": int(self.cfg.daily_fetches),
+            "wayback_requests": int(self.cfg.daily_wayback_requests),
         }
+        return {name: max(0, limit - int(used.get(name) or 0)) for name, limit in limits.items()}
 
     # ------------------------------------------------------------------ meta
 
@@ -1287,12 +1955,29 @@ class Store:
     # ----------------------------------------------------------------- stats
 
     def stats(self) -> dict[str, Any]:
-        """Sizes for ``health()``: pages, hosts, WARC and database bytes, cache rows, queue counts."""
+        """Sizes for ``health()``: pages, hosts, WARC and database bytes, cache rows, queue counts.
+
+        ``pages`` counts every page row; ``external_pages`` counts those whose
+        record lies in an external file (indexed in place), ``external_roots``
+        the registered roots and ``external_roots_missing`` those whose folder
+        is gone now. ``warc_bytes`` counts only the store's own day files under
+        ``cfg.warc_root``. ``asks`` is how many questions are on record (never
+        their text). A missing external folder never makes this fail.
+        """
         with self._lock:
             pages = int(self._query("SELECT COUNT(*) AS n FROM pages")[0]["n"])
             hosts = int(self._query("SELECT COUNT(DISTINCT host) AS n FROM pages")[0]["n"])
             cache_rows = int(self._query("SELECT COUNT(*) AS n FROM cdx_cache")[0]["n"])
+            external_pages = int(
+                self._query(
+                    "SELECT COUNT(*) AS n FROM pages WHERE substr(warc_path, 1, 1) = ?",
+                    (_EXTERNAL_PREFIX,),
+                )[0]["n"]
+            )
+            roots = [str(r["path"]) for r in self._query("SELECT path FROM warc_roots")]
+            asks = self.asks.count()
             queue = self.queue_counts()
+        missing = sum(1 for root in roots if not Path(root).is_dir())
         warc_bytes = _warc_bytes(self.cfg.warc_root)
         db_bytes = 0
         for suffix in ("", "-wal"):
@@ -1307,4 +1992,8 @@ class Store:
             "db_bytes": db_bytes,
             "cache_rows": cache_rows,
             "queue": queue,
+            "external_pages": external_pages,
+            "external_roots": len(roots),
+            "external_roots_missing": missing,
+            "asks": asks,
         }

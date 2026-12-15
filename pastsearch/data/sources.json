@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "about": "What each source's rows may be used for. Read by pastsearch/licences.py. Facts come from research/BRIEF_CORRECTIONS.md and design/DESIGN.md (2026-12-15); terms_checked_on stays null until a person has read the source's terms themselves. 'unknown' always refuses.",
+  "sources": {
+    "live": {
+      "name": "Live web (pages fetched from their own sites)",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "no",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Each page belongs to its author and there is no licence for the collection. Pointers and quotes within the shared-mode caps may be shown; page text is never exported (no third-party page text in anything published)."
+    },
+    "local": {
+      "name": "The pastsearch store (local WARC files and full-text index)",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "no",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Copies of third-party pages made by this install. The WARC files and the full-text index stay private; discovery from them is served as pointers. Stored-copy playback and full text are local-mode capabilities (mode.py), not licence questions."
+    },
+    "wayback": {
+      "name": "Internet Archive Wayback Machine",
+      "licence": "custom",
+      "licence_url": "https://archive.org/about/terms.php",
+      "redistributable": "unknown",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Governed by the Internet Archive's Terms of Use, which the research could not read (the page did not render). An Archive post of 2014-12-30 says use of the collections is limited to noninfringing or fair use. Pointers and replay links send people to the Archive; exports wait until the terms are read. Page bodies belong to their authors."
+    },
+    "commoncrawl": {
+      "name": "Common Crawl",
+      "licence": "custom",
+      "licence_url": "https://commoncrawl.org/terms-of-use",
+      "redistributable": "no",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Terms of Use (2024-03-07): a limited, non-transferable, non-sublicensable licence, and third-party copyright must be respected. Extracted page text is never redistributed. Pointers and quotes within the shared-mode caps only."
+    },
+    "arquivo": {
+      "name": "Arquivo.pt",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "unknown",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Terms of use not read; the research recorded only the published per-IP rate limits (offending IPs are permanently blocked). Pointers and replay links only."
+    },
+    "delicious": {
+      "name": "Delicious bookmarks (SocialBM0311 dataset)",
+      "licence": "custom",
+      "licence_url": "https://www.zubiaga.org/datasets/socialbm0311/",
+      "redistributable": "no",
+      "commercial_ok": "no",
+      "serve_shared": false,
+      "terms_checked_on": null,
+      "notes": "Research-only licence; the copyright holders reserve all rights. Nothing derived from it (tags, counts, cards) is exported or shown to anyone but the operator without the authors' written permission. User ids are random and anonymised, and are still never published."
+    },
+    "hn": {
+      "name": "Hacker News (Algolia HN Search API)",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "unknown",
+      "commercial_ok": "unknown",
+      "serve_shared": false,
+      "terms_checked_on": null,
+      "notes": "The content licence is unstated, and the algolia/hn-search repository was archived on 2026-02-10. Held back (local mode only, no export) until its terms are known."
+    },
+    "dmoz": {
+      "name": "DMOZ Open Directory (archive.org item dmoz-rdf-20150327)",
+      "licence": "CC-BY-3.0",
+      "licence_url": "https://creativecommons.org/licenses/by/3.0/",
+      "redistributable": "yes",
+      "commercial_ok": "yes",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "The archive.org item's rights field says Attribution 3.0; the date the licence took effect is unconfirmed. Every export carries attribution to DMOZ. One 2015 snapshot: a row says only 'listed by 2015-03-27'."
+    },
+    "wikipedia": {
+      "name": "Wikipedia (external links and citations from dumps)",
+      "licence": "CC-BY-SA-4.0",
+      "licence_url": "https://dumps.wikimedia.org/legal.html",
+      "redistributable": "yes",
+      "commercial_ok": "yes",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Article text is CC BY-SA 4.0 (and GFDL): attribute, and carry CC BY-SA 4.0 if any text is included. The licence of the SQL tables is not stated, so only link facts (URL, article, dump date) are exported, never article text."
+    },
+    "searxng": {
+      "name": "SearXNG metasearch (run by the operator)",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "unknown",
+      "commercial_ok": "unknown",
+      "serve_shared": false,
+      "terms_checked_on": null,
+      "notes": "Results come from third-party search engines whose terms were not checked, so re-serving them to other people is held back: local mode only, no export, until the operator decides."
+    },
+    "bulk": {
+      "name": "Bulk ingest (downloaded crawls and external WARC or ARC folders)",
+      "licence": "unknown",
+      "licence_url": null,
+      "redistributable": "unknown",
+      "commercial_ok": "unknown",
+      "serve_shared": true,
+      "terms_checked_on": null,
+      "notes": "Mixed inputs (Common Crawl WARCs, the ArchiveTeam GeoCities collection, End of Term archives, folders listed in external_warc_roots), each under its own terms; the End of Term data page states no licence. Pointers and capped quotes may be served; exports wait for a per-input licence check, and Common Crawl text is never redistributed."
+    }
+  }
+}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 from pathlib import Path
 
@@ -10,7 +11,14 @@ from pastsearch import __version__
 from pastsearch.config import (
     CONTACT_PLACEHOLDER,
     DEFAULT_DENY_HOSTS,
+    DEFAULT_PLANS,
     DEFAULT_SHALLOW_PATTERNS,
+    LEDGER_KEY_ENV,
+    MAX_DAILY_WAYBACK_REQUESTS,
+    MAX_LANE_PER_SECOND,
+    MODES,
+    PACKAGED_SOURCES_PATH,
+    TOKEN_ENV,
     Config,
     load_config,
 )
@@ -142,8 +150,11 @@ def test_cfg_fixture_keeps_everything_under_tmp_path(cfg: Config, tmp_path: Path
         cfg.delicious_root,
         cfg.wishlist_path,
         cfg.db_path,
+        cfg.ledger_path,
+        cfg.keys_db_path,
     ):
         assert path.is_relative_to(tmp_path)
+    assert cfg.external_warc_roots == []
 
 
 # ------------------------------------------------------------- user agent, contact
@@ -558,3 +569,650 @@ def test_rates_at_or_below_the_archives_limits_are_accepted() -> None:
 def test_the_worker_may_not_outpace_the_tools() -> None:
     with pytest.raises(ValueError, match="worker_fetch_per_second must not exceed"):
         Config(tool_fetch_per_second=0.5, worker_fetch_per_second=1.0)
+
+
+# ===================================================== deployment, budgets, quotes
+# The settings added for M1 onwards: mode, bind address, daily Wayback budget,
+# retention, external WARC roots, ledger and keys paths, sources, plans, quote
+# limits, re-check age, the pace of the other archives.
+
+ALL_FIELDS = (
+    "archive_root",
+    "models_root",
+    "data_root",
+    "warc_root",
+    "delicious_root",
+    "wishlist_path",
+    "contact",
+    "cdx_per_minute",
+    "tool_fetch_per_second",
+    "worker_fetch_per_second",
+    "per_answer_cap",
+    "daily_cdx_rows",
+    "daily_fetches",
+    "cdx_cache_ttl_days",
+    "availability_cache_ttl_days",
+    "timeout_seconds",
+    "offline_after_failures",
+    "offline_probe_seconds",
+    "store_live",
+    "check_dead_limit",
+    "max_body_bytes",
+    "deny_hosts",
+    "allow_hosts",
+    "shallow_patterns",
+    "depth_limit",
+    "per_host_daily_cap",
+    "useful_threshold",
+    "searxng_url",
+    "pywb_url",
+    "pywb_collection",
+    "enable_arquivo",
+    "enable_hn",
+    "enable_commoncrawl",
+    "mode",
+    "bind_host",
+    "bind_port",
+    "require_token",
+    "daily_wayback_requests",
+    "worker_enabled",
+    "asks_retention_days",
+    "external_warc_roots",
+    "ledger_path",
+    "keys_db_path",
+    "sources_path",
+    "plans",
+    "quote_max_words",
+    "quote_max_fraction",
+    "quotes_per_result",
+    "quotes_per_voice",
+    "recheck_days",
+    "arquivo_per_second",
+    "hn_per_second",
+    "commoncrawl_per_second",
+    "enable_delicious",
+)
+
+EXPECTED_PLANS = {
+    "anonymous": {"per_minute": 30, "per_day": 2000},
+    "free": {"per_minute": 60, "per_day": 10000},
+    "research": {"per_minute": 120, "per_day": 50000},
+    "commercial": {"per_minute": 300, "per_day": 200000},
+    "operator": {"per_minute": 0, "per_day": 0},
+}
+
+SECRET_TOKEN = "tok-3f9a1c7e-not-a-real-token"
+SECRET_LEDGER_KEY = "hmac-8b2d6e4f-not-a-real-key"
+
+
+def test_field_names_are_the_contract() -> None:
+    assert tuple(f.name for f in dataclasses.fields(Config)) == ALL_FIELDS
+
+
+def test_new_defaults_match_the_assignment() -> None:
+    c = Config()
+    assert c.mode == "shared"
+    assert MODES == ("shared", "local")
+    assert c.bind_host == "127.0.0.1"
+    assert c.bind_port == 8000
+    assert c.require_token is False
+    assert c.daily_wayback_requests == 1000
+    assert c.worker_enabled is False
+    assert c.asks_retention_days == 30
+    assert c.external_warc_roots == []
+    assert c.sources_path is None
+    assert c.plans == EXPECTED_PLANS
+    assert c.quote_max_words == 25
+    assert c.quote_max_fraction == 0.10
+    assert c.quotes_per_result == 1
+    assert c.quotes_per_voice == 3
+    assert c.recheck_days == 30
+    assert c.arquivo_per_second == 1.0
+    assert c.hn_per_second == 1.0
+    assert c.commoncrawl_per_second == 1.0
+    assert c.enable_delicious is True
+    assert MAX_DAILY_WAYBACK_REQUESTS == 50000
+    assert MAX_LANE_PER_SECOND == 5.0
+
+
+def test_new_derived_paths_follow_data_root(tmp_path: Path) -> None:
+    default = Config()
+    assert default.ledger_path == Path("/archive/offline") / "pastsearch" / "ledger.db"
+    assert default.keys_db_path == Path("/archive/offline") / "pastsearch" / "keys.db"
+    by_root = Config(archive_root=tmp_path / "a")
+    assert by_root.ledger_path == tmp_path / "a" / "pastsearch" / "ledger.db"
+    assert by_root.keys_db_path == tmp_path / "a" / "pastsearch" / "keys.db"
+    by_data = Config(archive_root=tmp_path / "a", data_root=tmp_path / "db")
+    assert by_data.ledger_path == tmp_path / "db" / "ledger.db"
+    assert by_data.keys_db_path == tmp_path / "db" / "keys.db"
+
+
+def test_explicit_ledger_and_keys_paths_win(tmp_path: Path) -> None:
+    c = Config(
+        archive_root=tmp_path / "a",
+        ledger_path=str(tmp_path / "l.db"),
+        keys_db_path=tmp_path / "k.db",
+    )
+    assert c.ledger_path == tmp_path / "l.db" and isinstance(c.ledger_path, Path)
+    assert c.keys_db_path == tmp_path / "k.db"
+
+
+def test_replace_rederives_ledger_and_keys_only_when_reset(tmp_path: Path) -> None:
+    c = Config(archive_root=tmp_path / "a")
+    kept = dataclasses.replace(c, data_root=tmp_path / "b")
+    assert kept.ledger_path == tmp_path / "a" / "pastsearch" / "ledger.db"
+    fresh = dataclasses.replace(c, data_root=tmp_path / "b", ledger_path=None, keys_db_path=None)
+    assert fresh.ledger_path == tmp_path / "b" / "ledger.db"
+    assert fresh.keys_db_path == tmp_path / "b" / "keys.db"
+
+
+def test_sources_path_none_means_the_packaged_registry(tmp_path: Path) -> None:
+    c = Config()
+    assert c.sources_path is None
+    assert c.sources_file == PACKAGED_SOURCES_PATH
+    assert PACKAGED_SOURCES_PATH.parts[-3:] == ("pastsearch", "data", "sources.json")
+    own = Config(sources_path=str(tmp_path / "s.json"))
+    assert own.sources_path == tmp_path / "s.json" and isinstance(own.sources_path, Path)
+    assert own.sources_file == tmp_path / "s.json"
+
+
+def test_plans_are_copies_not_shared() -> None:
+    a, b = Config(), Config()
+    a.plans["free"]["per_minute"] = 1
+    a.plans["extra"] = {"per_minute": 1, "per_day": 1}
+    assert b.plans == EXPECTED_PLANS
+    assert DEFAULT_PLANS["free"]["per_minute"] == 60
+    with pytest.raises(TypeError):
+        DEFAULT_PLANS["free"]["per_minute"] = 1  # type: ignore[index]
+    given = {
+        "anonymous": {"per_minute": 1, "per_day": 2},
+        "operator": {"per_minute": 0, "per_day": 0},
+    }
+    c = Config(plans=given)
+    given["anonymous"]["per_minute"] = 99
+    assert c.plans["anonymous"]["per_minute"] == 1
+
+
+def test_external_warc_roots_become_paths(tmp_path: Path) -> None:
+    given = [str(tmp_path / "one"), tmp_path / "two"]
+    c = Config(external_warc_roots=given)
+    assert c.external_warc_roots == [tmp_path / "one", tmp_path / "two"]
+    assert all(isinstance(p, Path) for p in c.external_warc_roots)
+    given.append("three")
+    assert len(c.external_warc_roots) == 2  # a copy, not the caller's list
+    assert Config(external_warc_roots=(str(tmp_path),)).external_warc_roots == [tmp_path]
+    assert Config().external_warc_roots is not Config().external_warc_roots
+
+
+def test_mode_and_bind_host_are_trimmed() -> None:
+    assert Config(mode=" LOCAL ").mode == "local"
+    assert Config(mode="Shared").mode == "shared"
+    assert Config(bind_host=" 0.0.0.0 ").bind_host == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1",
+        "127.8.9.10",
+        "127.255.255.254",
+        "::1",
+        "[::1]",
+        "0:0:0:0:0:0:0:1",
+        "localhost",
+        "LocalHost",
+        "localhost.",
+        " 127.0.0.1 ",
+    ],
+)
+def test_bind_is_loopback_for_loopback_hosts(host: str) -> None:
+    assert Config(bind_host=host).bind_is_loopback
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "0.0.0.0",
+        "::",
+        "128.0.0.1",
+        "126.255.255.255",
+        "192.0.2.10",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",  # mapped: not on the list, so not loopback
+        "example.com",
+        "localhost.example.com",
+        "app.localhost",
+        "localhostx",
+        "[127.0.0.1]",
+    ],
+)
+def test_bind_is_loopback_false_for_others(host: str) -> None:
+    assert not Config(bind_host=host).bind_is_loopback
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"mode": "remote"}, "mode"),
+        ({"mode": ""}, "mode"),
+        ({"mode": 1}, "mode"),
+        ({"bind_host": ""}, "bind_host"),
+        ({"bind_host": "   "}, "bind_host"),
+        ({"bind_host": None}, "bind_host"),
+        ({"bind_port": 0}, "bind_port"),
+        ({"bind_port": -1}, "bind_port"),
+        ({"bind_port": 65536}, "bind_port"),
+        ({"bind_port": "8000"}, "bind_port"),
+        ({"bind_port": 8000.0}, "bind_port"),
+        ({"bind_port": True}, "bind_port"),
+        ({"daily_wayback_requests": -1}, "daily_wayback_requests"),
+        ({"daily_wayback_requests": 50001}, "daily_wayback_requests"),
+        ({"asks_retention_days": -1}, "asks_retention_days"),
+        ({"recheck_days": 0}, "recheck_days"),
+        ({"quote_max_words": 0}, "quote_max_words"),
+        ({"quotes_per_result": 0}, "quotes_per_result"),
+        ({"quotes_per_voice": 0}, "quotes_per_voice"),
+        ({"quote_max_fraction": 0}, "quote_max_fraction"),
+        ({"quote_max_fraction": -0.1}, "quote_max_fraction"),
+        ({"quote_max_fraction": 1.01}, "quote_max_fraction"),
+        ({"quote_max_fraction": float("nan")}, "quote_max_fraction"),
+        ({"quote_max_fraction": "0.1"}, "quote_max_fraction"),
+        ({"arquivo_per_second": 0}, "arquivo_per_second"),
+        ({"arquivo_per_second": 5.01}, "arquivo_per_second"),
+        ({"hn_per_second": -1.0}, "hn_per_second"),
+        ({"hn_per_second": 6}, "hn_per_second"),
+        ({"commoncrawl_per_second": float("nan")}, "commoncrawl_per_second"),
+        ({"commoncrawl_per_second": 50.0}, "commoncrawl_per_second"),
+        ({"require_token": "yes"}, "require_token"),
+        ({"worker_enabled": 1}, "worker_enabled"),
+        ({"enable_delicious": None}, "enable_delicious"),
+        ({"external_warc_roots": "/srv/warcs"}, "external_warc_roots"),
+        ({"external_warc_roots": [""]}, "external_warc_roots"),
+        ({"external_warc_roots": [1]}, "external_warc_roots"),
+        ({"sources_path": 3}, "path"),
+    ],
+)
+def test_new_invalid_values_are_rejected(kwargs: dict[str, object], field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        Config(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("plans", "words"),
+    [
+        (None, "mapping"),
+        ([], "mapping"),
+        ({}, "anonymous, operator must be present"),
+        ({"anonymous": {"per_minute": 1, "per_day": 1}}, "operator must be present"),
+        ({"operator": {"per_minute": 0, "per_day": 0}}, "anonymous must be present"),
+        ({"anonymous": 5, "operator": {"per_minute": 0, "per_day": 0}}, "anonymous must be"),
+        ({"anonymous": {"per_minute": 1}, "operator": {"per_minute": 0, "per_day": 0}}, "keys"),
+        (
+            {
+                "anonymous": {"per_minute": 1, "per_day": 1, "per_hour": 1},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "per_hour",
+        ),
+        (
+            {
+                "anonymous": {"per_minute": -1, "per_day": 1},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "anonymous.per_minute",
+        ),
+        (
+            {
+                "anonymous": {"per_minute": 1, "per_day": 1.5},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "anonymous.per_day",
+        ),
+        (
+            {
+                "anonymous": {"per_minute": True, "per_day": 1},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "anonymous.per_minute",
+        ),
+        (
+            {
+                "anonymous": {"per_minute": "30", "per_day": 1},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "anonymous.per_minute",
+        ),
+        (
+            {
+                "": {"per_minute": 1, "per_day": 1},
+                "anonymous": {"per_minute": 1, "per_day": 1},
+                "operator": {"per_minute": 0, "per_day": 0},
+            },
+            "plan name",
+        ),
+    ],
+)
+def test_bad_plans_are_rejected(plans: object, words: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(words)) as info:
+        Config(plans=plans)  # type: ignore[arg-type]
+    assert "plans" in str(info.value)
+
+
+def test_new_boundary_values_are_accepted() -> None:
+    low = Config(
+        bind_port=1,
+        daily_wayback_requests=0,
+        asks_retention_days=0,
+        recheck_days=1,
+        quote_max_words=1,
+        quotes_per_result=1,
+        quotes_per_voice=1,
+        quote_max_fraction=0.001,
+        arquivo_per_second=0.01,
+        hn_per_second=0.01,
+        commoncrawl_per_second=0.01,
+        plans={
+            "anonymous": {"per_minute": 0, "per_day": 0},
+            "operator": {"per_minute": 0, "per_day": 0},
+        },
+    )
+    assert low.daily_wayback_requests == 0 and low.asks_retention_days == 0
+    high = Config(
+        bind_port=65535,
+        daily_wayback_requests=50000,
+        quote_max_fraction=1.0,
+        quote_max_words=10_000,
+        arquivo_per_second=5.0,
+        hn_per_second=5,
+        commoncrawl_per_second=5.0,
+    )
+    assert high.bind_port == 65535 and high.daily_wayback_requests == 50000
+    assert high.quote_max_fraction == 1.0 and high.hn_per_second == 5
+
+
+# ------------------------------------------------------- new fields from YAML
+
+
+def test_new_fields_from_yaml(tmp_path: Path) -> None:
+    one, two = (tmp_path / "w1").as_posix(), (tmp_path / "w2").as_posix()
+    path = write_yaml(
+        tmp_path,
+        f"""
+mode: local
+bind_host: "::1"
+bind_port: 8443
+require_token: yes
+daily_wayback_requests: 250
+worker_enabled: true
+asks_retention_days: 0
+external_warc_roots:
+  - '{one}'
+  - '{two}'
+ledger_path: '{(tmp_path / "led.db").as_posix()}'
+keys_db_path: '{(tmp_path / "keys.db").as_posix()}'
+sources_path: '{(tmp_path / "src.json").as_posix()}'
+plans:
+  anonymous: {{per_minute: 5, per_day: 50}}
+  operator: {{per_minute: 0, per_day: 0}}
+  partner: {{per_minute: 90, per_day: 9000}}
+quote_max_words: 20
+quote_max_fraction: 0.05
+quotes_per_result: 2
+quotes_per_voice: 4
+recheck_days: 14
+arquivo_per_second: 0.5
+hn_per_second: 2
+commoncrawl_per_second: 0.25
+enable_delicious: false
+""",
+    )
+    c = load_config(path, env={})
+    assert c.mode == "local"
+    assert c.bind_host == "::1" and c.bind_is_loopback
+    assert c.bind_port == 8443
+    assert c.require_token is True
+    assert c.daily_wayback_requests == 250
+    assert c.worker_enabled is True
+    assert c.asks_retention_days == 0
+    assert c.external_warc_roots == [tmp_path / "w1", tmp_path / "w2"]
+    assert c.ledger_path == tmp_path / "led.db"
+    assert c.keys_db_path == tmp_path / "keys.db"
+    assert c.sources_path == tmp_path / "src.json"
+    assert c.plans == {  # the YAML mapping replaces the defaults as a whole
+        "anonymous": {"per_minute": 5, "per_day": 50},
+        "operator": {"per_minute": 0, "per_day": 0},
+        "partner": {"per_minute": 90, "per_day": 9000},
+    }
+    assert c.quote_max_words == 20
+    assert c.quote_max_fraction == 0.05
+    assert c.quotes_per_result == 2
+    assert c.quotes_per_voice == 4
+    assert c.recheck_days == 14
+    assert c.arquivo_per_second == 0.5
+    assert c.hn_per_second == 2.0 and isinstance(c.hn_per_second, float)
+    assert c.commoncrawl_per_second == 0.25
+    assert c.enable_delicious is False
+
+
+def test_yaml_external_warc_roots_as_separated_text_or_blank(tmp_path: Path) -> None:
+    joined = os.pathsep.join([(tmp_path / "a").as_posix(), (tmp_path / "b").as_posix()])
+    path = write_yaml(tmp_path, f"external_warc_roots: '{joined}'\n")
+    assert load_config(path, env={}).external_warc_roots == [tmp_path / "a", tmp_path / "b"]
+    blank = write_yaml(tmp_path, "external_warc_roots:\nsources_path:\n", "blank.yaml")
+    c = load_config(blank, env={})
+    assert c.external_warc_roots == []
+    assert c.sources_path is None
+
+
+def test_yaml_derived_paths_follow_yaml_data_root(tmp_path: Path) -> None:
+    path = write_yaml(tmp_path, f"data_root: '{(tmp_path / 'd').as_posix()}'\n")
+    c = load_config(path, env={})
+    assert c.ledger_path == tmp_path / "d" / "ledger.db"
+    assert c.keys_db_path == tmp_path / "d" / "keys.db"
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        ("mode: public\n", "mode"),
+        ("mode:\n", "mode"),
+        ("bind_port: 70000\n", "bind_port"),
+        ("bind_port: http\n", "bind_port"),
+        ("bind_host: ''\n", "bind_host"),
+        ("daily_wayback_requests: 100000\n", "daily_wayback_requests"),
+        ("daily_wayback_requests: -1\n", "daily_wayback_requests"),
+        ("require_token: perhaps\n", "require_token"),
+        ("asks_retention_days: -3\n", "asks_retention_days"),
+        ("recheck_days: 0\n", "recheck_days"),
+        ("quote_max_fraction: 2\n", "quote_max_fraction"),
+        ("quote_max_words: 0\n", "quote_max_words"),
+        ("hn_per_second: 10\n", "hn_per_second"),
+        ("external_warc_roots: {a: 1}\n", "external_warc_roots"),
+        ("external_warc_roots: [1, 2]\n", "external_warc_roots"),
+        ("plans:\n", "plans"),
+        ("plans: [anonymous]\n", "plans"),
+        ("plans: {free: {per_minute: 1, per_day: 1}}\n", "plans"),
+        (
+            "plans: {anonymous: {per_minute: 1, per_day: -1}, operator: {per_minute: 0, per_day: 0}}\n",
+            "plans",
+        ),
+    ],
+)
+def test_bad_yaml_new_values_raise_value_error(tmp_path: Path, text: str, field: str) -> None:
+    path = write_yaml(tmp_path, text)
+    with pytest.raises(ValueError, match=field):
+        load_config(path, env={})
+
+
+# -------------------------------------------------------- new fields from env
+
+
+def test_new_fields_from_env(tmp_path: Path) -> None:
+    roots = os.pathsep.join([str(tmp_path / "w1"), " ", str(tmp_path / "w2"), ""])
+    c = load_config(
+        env={
+            "PASTSEARCH_MODE": "local",
+            "PASTSEARCH_BIND_HOST": "localhost",
+            "PASTSEARCH_BIND_PORT": "9000",
+            "PASTSEARCH_REQUIRE_TOKEN": "on",
+            "PASTSEARCH_DAILY_WAYBACK_REQUESTS": "0",
+            "PASTSEARCH_WORKER_ENABLED": "1",
+            "PASTSEARCH_ASKS_RETENTION_DAYS": "7",
+            "PASTSEARCH_EXTERNAL_WARC_ROOTS": roots,
+            "PASTSEARCH_LEDGER_PATH": str(tmp_path / "led.db"),
+            "PASTSEARCH_KEYS_DB_PATH": str(tmp_path / "k.db"),
+            "PASTSEARCH_SOURCES_PATH": str(tmp_path / "s.json"),
+            "PASTSEARCH_QUOTE_MAX_WORDS": "15",
+            "PASTSEARCH_QUOTE_MAX_FRACTION": "0.2",
+            "PASTSEARCH_QUOTES_PER_RESULT": "2",
+            "PASTSEARCH_QUOTES_PER_VOICE": "5",
+            "PASTSEARCH_RECHECK_DAYS": "60",
+            "PASTSEARCH_ARQUIVO_PER_SECOND": "0.5",
+            "PASTSEARCH_HN_PER_SECOND": "5",
+            "PASTSEARCH_COMMONCRAWL_PER_SECOND": "2.5",
+            "PASTSEARCH_ENABLE_DELICIOUS": "no",
+        }
+    )
+    assert c.mode == "local"
+    assert c.bind_host == "localhost" and c.bind_is_loopback
+    assert c.bind_port == 9000 and isinstance(c.bind_port, int)
+    assert c.require_token is True
+    assert c.daily_wayback_requests == 0
+    assert c.worker_enabled is True
+    assert c.asks_retention_days == 7
+    assert c.external_warc_roots == [tmp_path / "w1", tmp_path / "w2"]  # blanks skipped
+    assert c.ledger_path == tmp_path / "led.db"
+    assert c.keys_db_path == tmp_path / "k.db"
+    assert c.sources_path == tmp_path / "s.json"
+    assert c.quote_max_words == 15
+    assert c.quote_max_fraction == 0.2
+    assert c.quotes_per_result == 2
+    assert c.quotes_per_voice == 5
+    assert c.recheck_days == 60
+    assert c.arquivo_per_second == 0.5
+    assert c.hn_per_second == 5.0
+    assert c.commoncrawl_per_second == 2.5
+    assert c.enable_delicious is False
+    assert c.plans == EXPECTED_PLANS
+
+
+def test_env_external_warc_roots_use_the_os_path_separator(tmp_path: Path) -> None:
+    one = str(tmp_path / "one")
+    # The other platform's separator is not a separator here.
+    other = ";" if os.pathsep == ":" else ":"
+    c = load_config(env={"PASTSEARCH_EXTERNAL_WARC_ROOTS": one})
+    assert c.external_warc_roots == [tmp_path / "one"]
+    c = load_config(env={"PASTSEARCH_EXTERNAL_WARC_ROOTS": os.pathsep.join([one, one + "2"])})
+    assert c.external_warc_roots == [tmp_path / "one", tmp_path / "one2"]
+    c = load_config(env={"PASTSEARCH_EXTERNAL_WARC_ROOTS": "rel" + other + "dir"})
+    assert c.external_warc_roots == [Path("rel" + other + "dir")]
+
+
+def test_env_blank_external_warc_roots_keeps_yaml(tmp_path: Path) -> None:
+    path = write_yaml(tmp_path, f"external_warc_roots: ['{(tmp_path / 'w').as_posix()}']\n")
+    c = load_config(path, env={"PASTSEARCH_EXTERNAL_WARC_ROOTS": "  "})
+    assert c.external_warc_roots == [tmp_path / "w"]
+
+
+def test_env_derived_paths_follow_env_data_root(tmp_path: Path) -> None:
+    c = load_config(env={"PASTSEARCH_DATA_ROOT": str(tmp_path / "d")})
+    assert c.ledger_path == tmp_path / "d" / "ledger.db"
+    assert c.keys_db_path == tmp_path / "d" / "keys.db"
+
+
+def test_plans_are_never_read_from_the_environment(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="PASTSEARCH_PLANS.*YAML"):
+        load_config(env={"PASTSEARCH_PLANS": "free=1"})
+    path = write_yaml(
+        tmp_path,
+        "plans: {anonymous: {per_minute: 1, per_day: 2}, operator: {per_minute: 0, per_day: 0}}\n",
+    )
+    c = load_config(path, env={"PASTSEARCH_PLANS": " "})  # blank counts as unset
+    assert c.plans["anonymous"] == {"per_minute": 1, "per_day": 2}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("PASTSEARCH_MODE", "public"),
+        ("PASTSEARCH_BIND_PORT", "0"),
+        ("PASTSEARCH_BIND_PORT", "eighty"),
+        ("PASTSEARCH_DAILY_WAYBACK_REQUESTS", "50001"),
+        ("PASTSEARCH_DAILY_WAYBACK_REQUESTS", "-1"),
+        ("PASTSEARCH_REQUIRE_TOKEN", "maybe"),
+        ("PASTSEARCH_WORKER_ENABLED", "2"),
+        ("PASTSEARCH_ASKS_RETENTION_DAYS", "-1"),
+        ("PASTSEARCH_RECHECK_DAYS", "0"),
+        ("PASTSEARCH_QUOTE_MAX_FRACTION", "0"),
+        ("PASTSEARCH_QUOTES_PER_VOICE", "0"),
+        ("PASTSEARCH_ARQUIVO_PER_SECOND", "5.5"),
+        ("PASTSEARCH_HN_PER_SECOND", "nan"),
+        ("PASTSEARCH_COMMONCRAWL_PER_SECOND", "0"),
+    ],
+)
+def test_bad_env_new_values_raise_value_error(name: str, value: str) -> None:
+    field = name.removeprefix("PASTSEARCH_").lower()
+    with pytest.raises(ValueError, match=f"{name}|{field}"):
+        load_config(env={name: value})
+
+
+# ------------------------------------------------------------------- secrets
+
+
+def test_secret_env_names() -> None:
+    assert TOKEN_ENV == "PASTSEARCH_TOKEN"
+    assert LEDGER_KEY_ENV == "PASTSEARCH_LEDGER_KEY"
+    names = {f.name for f in dataclasses.fields(Config)}
+    assert "token" not in names and "ledger_key" not in names
+
+
+def _assert_no_secret(text: str) -> None:
+    assert SECRET_TOKEN not in text
+    assert SECRET_LEDGER_KEY not in text
+
+
+def test_secret_env_vars_are_ignored_and_never_stored() -> None:
+    env = {TOKEN_ENV: SECRET_TOKEN, LEDGER_KEY_ENV: SECRET_LEDGER_KEY}
+    c = load_config(env=env)
+    assert c == Config()
+    _assert_no_secret(repr(c))
+    _assert_no_secret(str(dataclasses.asdict(c)))
+    _assert_no_secret(repr(vars(c)))
+
+
+def test_secret_env_vars_in_the_process_env_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(TOKEN_ENV, SECRET_TOKEN)
+    monkeypatch.setenv(LEDGER_KEY_ENV, SECRET_LEDGER_KEY)
+    c = load_config()
+    assert c == Config()
+    _assert_no_secret(repr(c))
+
+
+def test_errors_never_carry_secret_values(tmp_path: Path) -> None:
+    env = {
+        TOKEN_ENV: SECRET_TOKEN,
+        LEDGER_KEY_ENV: SECRET_LEDGER_KEY,
+        "PASTSEARCH_BIND_PORT": "0",
+    }
+    with pytest.raises(ValueError) as info:
+        load_config(env=env)
+    _assert_no_secret(str(info.value))
+    path = write_yaml(tmp_path, "cdx_per_minuet: 1\n")
+    with pytest.raises(ValueError) as info:
+        load_config(path, env=env)
+    _assert_no_secret(str(info.value))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("token", SECRET_TOKEN), ("ledger_key", SECRET_LEDGER_KEY)]
+)
+def test_secrets_in_yaml_are_refused_without_echoing_them(
+    tmp_path: Path, key: str, value: str
+) -> None:
+    path = write_yaml(tmp_path, f"{key}: {value}\n")
+    with pytest.raises(ValueError, match="secret") as info:
+        load_config(path, env={})
+    message = str(info.value)
+    assert key in message
+    assert "PASTSEARCH_TOKEN" in message and "PASTSEARCH_LEDGER_KEY" in message
+    _assert_no_secret(message)

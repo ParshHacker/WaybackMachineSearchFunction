@@ -1,12 +1,22 @@
-"""Tests for pastsearch.models: the Page object and its date basis."""
+"""Tests for pastsearch.models: the Page object, its date basis, and the Hit every lane returns."""
 
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 
-from pastsearch.models import DATE_BASES, SOURCES, Page, date_basis_for
+from pastsearch.models import (
+    DATE_BASES,
+    EVIDENCE_BASES,
+    PERIOD_EVIDENCE_LABELS,
+    PERIOD_LABELS,
+    SOURCES,
+    Hit,
+    Page,
+    date_basis_for,
+)
 
 # Every field a page object carries (brief section 6, plus the team's additions).
 PAGE_KEYS = {
@@ -86,7 +96,8 @@ def test_every_known_source_is_accepted(source: str) -> None:
 
 
 def test_the_sources_and_bases_are_the_contracted_ones() -> None:
-    assert set(SOURCES) == {
+    # The M0 names keep their places; new ones are only ever appended.
+    assert SOURCES[:8] == (
         "live",
         "local",
         "wayback",
@@ -95,7 +106,9 @@ def test_the_sources_and_bases_are_the_contracted_ones() -> None:
         "delicious",
         "hn",
         "searxng",
-    }
+    )
+    assert set(SOURCES) == set(SOURCES[:8]) | {"dmoz", "wikipedia", "bulk"}
+    assert len(SOURCES) == len(set(SOURCES))
     assert DATE_BASES == ("dateline", "capture", "bookmark", "unknown")
 
 
@@ -123,3 +136,143 @@ def test_date_basis_is_the_strongest_date_present(
 ) -> None:
     assert date_basis_for(dateline, capture_ts, bookmark) == expected
     assert expected in DATE_BASES
+
+
+# ---------------------------------------------------------------------- Hit
+
+HIT_FIELDS = {
+    "lane",
+    "score",
+    "evidence_date",
+    "evidence_basis",
+    "evidence_count",
+    "label",
+    "voice",
+    "hit_id",
+    "extra",
+}
+
+
+def _page() -> Page:
+    return Page(
+        url="http://blog.example.com/2006/05/netbooks.html",
+        host="",
+        title="Netbooks",
+        source="wayback",
+        capture_ts="2006-06-01T00:00:00Z",
+        dateline="2006-05-20",
+        date_basis="dateline",
+    )
+
+
+def test_hit_defaults() -> None:
+    hit = Hit(page=_page(), lane="local")
+    assert hit.score == 0.0 and isinstance(hit.score, float)
+    assert hit.evidence_date is None and hit.evidence_basis is None
+    assert hit.evidence_count == 0
+    assert hit.label == "U" and hit.voice == "" and hit.hit_id == "" and hit.extra == {}
+    assert not hit.is_period_evidence
+
+
+def test_the_period_labels_and_evidence_bases_are_the_contracted_ones() -> None:
+    assert PERIOD_LABELS == ("P1", "P2", "E", "P3", "B", "L", "U")  # strongest first
+    assert PERIOD_EVIDENCE_LABELS == ("P1", "P2", "E")
+    assert EVIDENCE_BASES == ("bookmark", "listing", "citation", "post")
+    from pastsearch import dating
+
+    # One definition: models repeats dating's objects, it does not copy them.
+    assert PERIOD_LABELS is dating.PERIOD_ORDER
+    assert PERIOD_EVIDENCE_LABELS is dating.PERIOD_EVIDENCE
+
+
+@pytest.mark.parametrize("label", PERIOD_LABELS)
+def test_every_period_label_is_accepted_and_only_three_are_evidence(label: str) -> None:
+    hit = Hit(page=_page(), lane="local", label=label)
+    assert hit.label == label
+    assert hit.is_period_evidence == (label in {"P1", "P2", "E"})
+
+
+@pytest.mark.parametrize("basis", [None, *EVIDENCE_BASES])
+def test_every_evidence_basis_is_accepted(basis: str | None) -> None:
+    assert Hit(page=_page(), lane="delicious", evidence_basis=basis).evidence_basis == basis
+
+
+def test_hit_to_dict_is_the_page_plus_the_hit_fields_and_json_ready() -> None:
+    page = _page()
+    hit = Hit(
+        page=page,
+        lane="delicious",
+        score=2,
+        evidence_date="2006-05-21",
+        evidence_basis="bookmark",
+        evidence_count=4,
+        label="P1",
+        voice="blog.example.com",
+        hit_id="h-1",
+        extra={"tags": ["netbook", "eeepc"], "n": 4},
+    )
+    data = hit.to_dict()
+    assert set(data) == PAGE_KEYS | HIT_FIELDS
+    for key, value in page.to_dict().items():
+        assert data[key] == value  # every page field, unchanged
+    assert data["lane"] == "delicious" and data["score"] == 2.0
+    assert data["evidence_date"] == "2006-05-21" and data["evidence_basis"] == "bookmark"
+    assert data["evidence_count"] == 4 and data["label"] == "P1"
+    assert data["voice"] == "blog.example.com" and data["hit_id"] == "h-1"
+    assert data["extra"] == {"tags": ["netbook", "eeepc"], "n": 4}
+    # The three dates stay apart: the evidence date never replaces the page's dates.
+    assert data["capture_ts"] == "2006-06-01T00:00:00Z" and data["dateline"] == "2006-05-20"
+    assert json.loads(json.dumps(data)) == data
+
+
+def test_hit_extra_is_copied_in_and_out() -> None:
+    given = {"tags": ["a"]}
+    hit = Hit(page=_page(), lane="local", extra=given)
+    given["tags"].append("b")
+    assert hit.extra == {"tags": ["a"]}
+    out = hit.to_dict()
+    out["extra"]["tags"].append("c")
+    assert hit.extra == {"tags": ["a"]}
+
+
+def test_hit_blank_evidence_date_means_none() -> None:
+    assert Hit(page=_page(), lane="local", evidence_date="  ").evidence_date is None
+    assert Hit(page=_page(), lane="local", evidence_date="20060521").evidence_date == "20060521"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"page": {"url": "http://a.example/"}},
+        {"page": None},
+        {"lane": ""},
+        {"lane": "   "},
+        {"lane": None},
+        {"score": math.nan},
+        {"score": math.inf},
+        {"score": "1.0"},
+        {"score": True},
+        {"evidence_date": "last spring"},
+        {"evidence_date": "2006-02-30"},
+        {"evidence_date": 2006},
+        {"evidence_basis": "tweet"},
+        {"evidence_basis": ""},
+        {"evidence_count": -1},
+        {"evidence_count": 1.5},
+        {"evidence_count": True},
+        {"label": "P4"},
+        {"label": "p1"},
+        {"label": None},
+        {"voice": None},
+        {"hit_id": 7},
+        {"extra": None},
+        {"extra": {1: "x"}},
+        {"extra": {"when": object()}},
+        {"extra": {"bad": math.nan}},
+    ],
+)
+def test_hit_refuses_bad_values(overrides: dict[str, object]) -> None:
+    values: dict[str, object] = {"page": _page(), "lane": "local"}
+    values.update(overrides)
+    with pytest.raises(ValueError):
+        Hit(**values)  # type: ignore[arg-type]

@@ -22,7 +22,7 @@ operator first.
 ## Architecture
 
 - **`net.py` is added to the brief's module list as the single choke point** for every remote request. The per-answer cap, the token buckets, the offline detector, the rate-limit holds, the time-outs and the User-Agent then hold in one place.
-- **`app.py` is added as the container:** one `Config`, one `Store` and one `Net` per process. The buckets and holds live on the `Net`, so tools and the worker share the Archive's pace only when they share it.
+- **`app.py` is added as the container:** one `Config`, one `Store` and one `Net` per process, and since M1a one `ExclusionLedger` and one licence manifest. The buckets and holds live on the `Net`, so tools and the worker share the Archive's pace only when they share it; every lane checks the same ledger and the same manifest.
 - **`models.py` (Page) and `util.py` (dates, URLs, hosts, digests)** are shared by every lane, so provenance and dates mean the same thing everywhere.
 - **Lanes join `App` as lazy attributes (`functools.cached_property`) and register their clean-up with `App.on_close`.** A command that needs only the store then never builds the rest.
 
@@ -135,10 +135,167 @@ operator first.
 
 ## App (`app.py`)
 
-- **`App(cfg=None, transport=None, *, clock, sleep, wall_clock)`.** `cfg` None means `load_config()`. The clocks are injectable so integration tests never sleep.
-- **`close()` closes the lanes newest first, then the `Net`, then the store. It runs every step even if one fails, raises the first error, and is safe to call twice.** No resource leaks on a partial failure.
-- **If the `Net` cannot be built, the store is closed before the error propagates.** There are no half-built apps.
+- **`App(cfg=None, transport=None, *, clock, sleep, wall_clock)`.** `cfg` None means `load_config()`. The clocks are injectable so integration tests never sleep. `wall_clock` stamps both the store and the ledger, so their times agree.
+- **`close()` closes the lanes newest first, then the `Net`, then the exclusion ledger, then the store. It runs every step even if one fails, raises the first error, and is safe to call twice.** No resource leaks on a partial failure.
+- **If any part cannot be built, whatever was already opened is closed (newest first) before the error propagates.** There are no half-built apps.
 - **A warning is logged while the contact is a placeholder.** The Archive asks for an identifiable User-Agent before live traffic.
+- **`App.sources` is read and validated before anything is opened, and frozen (`MappingProxyType` of read-only entries).** A bad or missing manifest then opens nothing, and no lane can change another lane's licence answers. `cfg.sources_path` None means the packaged `pastsearch/data/sources.json`, read through `importlib.resources`.
+- **`App.exclusions` is an `ExclusionLedger` at `cfg.ledger_path`, with the feed key from `PASTSEARCH_LEDGER_KEY` when set (`ledger.hmac_key_from_env`).** The key lives only in the environment, as the config contract requires. A key shorter than 16 bytes stops the start with a `ValueError` that does not echo it. The ledger file is created on first use, so a command that never touches exclusions never creates it.
+- **`App` builds no `KeyStore`.** Tokens and per-caller limits belong to the HTTP server, the only part that sees callers; building it later keeps a CLI run from opening `keys.db`.
+
+## M1a: three project decisions
+
+- **Questions are no longer written into WARC files.** Patron privacy (DESIGN section 2, invariant 9): a WARC file is kept for ever, copied, indexed by pywb and may be shared, so a question in its headers would outlive any retention promise. The question now goes to the `asks` table, kept `asks_retention_days` days (default 30; 0 records nothing) and purged when the store opens; page and sighting rows only point at it. This reverses section 7 of the original brief, which stored the question with each capture.
+- **By default one install sends at most 1,000 requests a day to the Archive (`daily_wayback_requests=1000`), and the frontier worker is off (`worker_enabled=False`).** pastsearch is a public tool, so its defaults are multiplied by every install that runs them, and the Archive has not confirmed any rate (DESIGN invariant 7). The operator can raise both in their own configuration, up to the ceilings (`MAX_DAILY_WAYBACK_REQUESTS=50000`, the per-second and per-minute ceilings of M0).
+- **Local mode from another machine needs the operator's token, and nothing proxied is ever local.** A reverse proxy or a tunnel in front of 127.0.0.1 would otherwise turn a public deployment into "local", with full text and stored playback for everyone. So `mode.request_mode` grants "local" only to a request with no forwarding header that comes from a loopback address or presents the operator's token, and `mode.check_startup` refuses a non-loopback bind without a token. A loopback bind needs no token for the operator's own machine (the M1a assignment; DESIGN invariant 6 asked for a token even there).
+
+## M1a: the shared vocabulary
+
+- **The vocabulary is fixed in code and tested:** modes (`config.MODES`, which `mode.py` and `voice.py` import), period labels (`dating.PERIOD_ORDER`, which `models.PERIOD_LABELS` is), lane statuses (`coverage.LANE_STATUSES`) and error kinds (`envelope.ERROR_KINDS`). One definition each, so modules cannot drift apart.
+- **DESIGN invariant 8's lane statuses `out_of_range` and `policy_excluded` are not added.** A lane whose data does not reach the window reports `not_enabled` with a reason saying so, and a lane refused by licence reports `not_enabled` with the reason `licence` (as DESIGN section 2, invariant 5 itself writes it). The fixed list stays the one every engineer built against.
+- **The absence sentence is "No evidence was found in the sources searched. That is not evidence that none existed."** (`coverage.ABSENCE_SENTENCE`), not invariant 8's shorter wording. It says plainly that absence of evidence is not evidence of absence.
+- **The envelope keys are `api` and `version`** (DESIGN section 4 wrote `api_version`). The assignment's names won; `api` is the API version (`"v1"`) and `version` is the package version.
+- **The coverage record is `coverage.Coverage` and the exclusion ledger is `ledger.ExclusionLedger`.** The code spec called the coverage class `Ledger`; two different "ledgers" would be confused.
+
+## Configuration additions (`config.py`, M1a)
+
+- **New fields:** `mode`, `bind_host`, `bind_port`, `require_token`, `daily_wayback_requests`, `worker_enabled`, `asks_retention_days`, `external_warc_roots`, `ledger_path`, `keys_db_path`, `sources_path`, `plans`, the quote limits (`quote_max_words=25`, `quote_max_fraction=0.10`, `quotes_per_result=1`, `quotes_per_voice=3`), `recheck_days=30`, the lane paces (`arquivo_per_second`, `hn_per_second`, `commoncrawl_per_second`, all 1.0) and `enable_delicious`. Plain values, so each module can be tested without a `Config`.
+- **`ledger_path` and `keys_db_path` derive from `data_root`** (`ledger.db`, `keys.db`), like the other derived paths. One folder holds every database of an install.
+- **`daily_wayback_requests` has a ceiling of 50,000 and the other archives' paces one of 5 per second.** Like the Archive's own limits, a typo can slow pastsearch down but never speed it up.
+- **`plans` is read from YAML only and replaces the default mapping as a whole;** `PASTSEARCH_PLANS` is refused. A nested mapping cannot be written in one variable, and merging would hide which limits are in force. Every plan has exactly `per_minute` and `per_day` (whole numbers, 0 = unlimited), and `anonymous` and `operator` must exist.
+- **`bind_is_loopback` is strict:** 127.0.0.0/8, `::1` and `localhost` only. `0.0.0.0`, `::`, IPv4-mapped addresses and `*.localhost` are not loopback, so a doubtful value never unlocks local mode. Config only checks that `mode` is `shared` or `local`; granting local mode is `mode.py`'s job.
+- **`mode` is trimmed and lower-cased before it is checked.** `LOCAL` is an obvious intent; the stored value is always exactly `shared` or `local`.
+- **`PASTSEARCH_TOKEN` and `PASTSEARCH_LEDGER_KEY` are environment-only secrets:** no `Config` field, refused in YAML (the error names the key, never the value), never in a repr or error. A secret in a config file ends up in backups and screenshots.
+- **`external_warc_roots` is split on `os.pathsep` in the environment** (`:` on Linux, `;` on Windows). A comma can be part of a folder name; the path separator is how `PATH` already works.
+- **New types are checked strictly** (integers must be `int`, not `bool` or `float`; rates must be finite numbers). A typo fails at start.
+- **`Config.sources_file`** names the manifest in use (the packaged one when `sources_path` is None), so `pastsearch config` can show it.
+
+## Dating (`dating.py`)
+
+- **The design's 3x4 period table is stored verbatim, and `period_label` takes the weakest cell a straddling date could fall in.** A dateline or capture known only to the month or year, or a day cut by a mid-day bound, must never be claimed for the stronger label.
+- **Only readings where the page was written no later than it was copied count.** That is the rule that makes the design's U cells unreachable, and it is applied to every straddling case.
+- **A missing capture gives U, whatever the dateline.** P3 would claim that a later copy is held when none is.
+- **Window bounds follow `util.in_window` and the store exactly** (blank bound open, an upper bound is the end of the period it names, midnight means the whole day, whole seconds). One window rule everywhere.
+- **A window bound that is unreadable, or a window that ends before it starts, raises `ValueError`; bad page dates never raise and give U.** The window is the caller's request, the page dates are messy evidence.
+- **`INTERVAL_BASES` includes `post`,** so a `Hit`'s evidence basis (`bookmark`, `listing`, `citation`, `post`) carries into `Interval.basis` unchanged.
+- **`interval_for` reads `evidence_date` with `evidence_basis` (as `models.Hit` names them), `first_bookmarked`, `url_date`, and a Hit's `capture_ts` and dateline through `hit.page`.** An evidence date without a basis is ignored and an unknown basis raises. A dateline later than the capture's day is ignored, as the store and `extract` drop it.
+- **`label_text` adds one warning per weak signal** (a bookmark shows only that the page existed then, not what it said). The code spec asks that "bookmark 2006 + capture 2014" stays L or P3 with a warning.
+
+## Coverage (`coverage.py`)
+
+- **`Coverage(clock=time.monotonic)` records lanes, calls, notes, the window, remote requests and the ledger's version and freshness; `to_dict` has a fixed key order and lanes sorted by name.** Coverage is written by code from what actually ran (invariant 8), and a fixed order makes it diffable.
+- **`timed(lane)` swallows every `PastsearchError` and records the matching skip; any other exception marks the lane `error` with reason "internal error" and is raised again; `BaseException`s pass untouched.** An upstream failure is a coverage fact; a bug or bad input must stay loud.
+- **Several marks on one lane add hits and milliseconds, and a skip is never hidden by a later `searched`.** A partly searched lane must not look complete. A lane registered but never marked comes out as `error` with "no outcome was recorded".
+- **Statements of non-existence ("did not exist", "no longer exists", "non-existent", ...) are refused at write time with `ValueError`, and `render_coverage` refuses a hand-made record holding one.** Not found is never not existed (invariant 8).
+- **`thin_evidence(n, threshold=2)` is a method that sets or clears the `evidence_thin` note, and `to_dict` carries a boolean `evidence_thin`.** The latest call wins, so a recount cannot leave a stale note.
+- **`render_coverage` writes one sentence per line in a fixed order and falls back to English for other languages;** newlines in text are collapsed so a reason cannot add a line.
+
+## Envelope (`envelope.py`)
+
+- **One shape for success and failure: `ok, data, error, coverage, warnings, request, api, version`, in that order.** A caller (a person, a program or a model) parses one structure.
+- **Only `ValueError` text (one line, at most 500 characters) and the text of classes that declare `error_kind` are shown; every other exception gets a fixed message.** Exception text can hold URLs, paths, query text or secrets.
+- **`UnicodeError` and `json.JSONDecodeError` map to `internal`, not `bad_request`.** They come from reading upstream data, not from the caller's arguments.
+- **A `NetError` that did not time out maps to `internal` with a fixed message.** Its text holds the URL.
+- **An exception class may declare `error_kind` (and `retry_after_s`) to map to a shared kind,** so other modules' errors reach the right kind without `envelope.py` importing them. No M1a module needed it: the new modules refuse bad input with `ValueError`. `store.ExternalRootMissing` deliberately declares none, because its message names a folder of the operator's.
+- **`retry_after_s` is whole seconds, rounded up, and the HTTP status table is fixed** (`excluded` is 451, `upstream_rate_limited` and the budget kinds 429, `offline` and `archive_busy` 503). A caller can wait without reading the message.
+
+## Join keys (`surt.py`)
+
+- **`urlkey_guess` is a clean-room canonicaliser written from documented behaviour; the AGPL `surt` package is never imported.** The project is Apache-2.0.
+- **Every rule the Archive may not share is one named constant, read at call time** (`LOWERCASE_PATH_AND_QUERY`, `STRIP_SESSION_IDS`, `DEFAULT_PORTS`, ...). None was checked against the live service, so each must be easy to change.
+- **Paths and queries are lower-cased (`LOWERCASE_PATH_AND_QUERY = True`) and escapes come out lower-case.** The Archive's documented canonicaliser options lower-case both, and a guess that kept case would miss every mixed-case URL. `ledger.py` lower-cases prefixes and keys to match; if this constant is ever turned off, those `.lower()` calls must go too.
+- **`urlkey_from_cdx` copies a CDX row's key byte for byte and refuses an unsplit line or the JSON header row.** A resolved key must never be recomputed or "fixed".
+- **`join_keys(url, cdx_row=None)` gives `{url, urlkey_guess, urlkey, resolved, canonicaliser}`; the URL always travels with the guess** (join contract level 1), so the Archive can recompute the key with its own canonicaliser.
+- **`surt_prefix_matches` matches only at boundaries: `com,example)/foo` and `com,example)/foo/` cover the key and anything after `/` or `?`, never `/foobar`; `com,example,` covers every subdomain; `com,example)` exactly that host and port.** An exclusion must never reach a sibling that shares its letters.
+- **`util.url_key` stays the store's identity and is never used for export keys.** The two differ (www2, ports per scheme, escapes, session ids), and DESIGN section 3.1 forbids the "SURT-ish" key in exports.
+- **`tests/fixtures/surt_pairs.txt` holds 77 pairs in 20 rule groups, derived from documented behaviour and labelled so.** Recorded keys from the live service would need a request we never make.
+
+## Voices (`voice.py`)
+
+- **The platform rules are one data table (`PLATFORM_RULES`); the first row whose host pattern matches decides.** New platforms are a row, not code.
+- **Members of one-person hosting platforms (GeoCities, FortuneCity, Angelfire, Tripod and `members.*` hosts, `~user` folders, LiveJournal-family journals, blogspot, wordpress.com, tumblr, typepad) are `personal`; everything unsure is `unknown`.** `visibility` hides withdrawn voices only when they are personal, so calling these `unknown` would show a person's withdrawn blog in shared mode.
+- **`organisation` and `media` come only from a card (an explicit `voice_kind` or a DMOZ-style directory path), never from a top-level domain.** A `.edu` or `.gov` host is a weak signal, and guessing it would need non-reserved test hosts.
+- **Every spelling of one LiveJournal or blogspot address gives one key** (`NAME.livejournal.com`, `NAME.blogspot.com`). Three results per voice must count the person once.
+- **`visibility`: a withdrawn personal voice is hidden in shared mode always, and in local mode unless `show_withdrawn_pointers` is True (then `pointer_only`); `closed=True` is never a withdrawal.** A host that shut down did not take anything back.
+- **`show_withdrawn_pointers` is not a `Config` field yet.** No route calls `visibility` in M1a; the safe default (hidden) holds until the reading pane needs the switch, and then the field is added with its tests.
+
+## Exclusion ledger (`ledger.py`)
+
+- **Its own SQLite file (`ledger.db`, WAL, schema 1 in `PRAGMA user_version`) with two insert-only tables, `entries` and `lifts`; triggers refuse UPDATE and DELETE, and `synchronous=FULL`.** Every decision stays readable, and writes are rare while losing an exclusion is costly.
+- **The defaults are `surt.urlkey_guess` and `surt.surt_prefix_matches`, imported at first use.** The integration test runs the ledger with them end to end, including `purge` against a real `Store`.
+- **Prefixes and keys are compared in lower case; a prefix the matcher cannot read is refused when it is added.** A stored prefix can then never make `is_excluded` raise later.
+- **An unknown or unreadable capture time matches every range.** A bad date must never let a row through.
+- **`filter` drops rows with no usable URL (fail closed); the matcher `purge` hands the store says False for them.** Serving needs proof a row is outside every exclusion; deleting needs a positive match.
+- **A replay link is checked as itself and as the page it replays.** An exclusion must hold whichever form a lane returns.
+- **`observe_cdx(url, status, rows, *, held=())`: a 403 adds `observed_403`; a 2xx with no rows adds `observed_vanished` only when `held` lists captures the store held in the queried range; repeats return the open entry's id.** The ledger cannot know on its own what was seen before, and a capture missing from a non-empty answer may only be outside the query's window or limit.
+- **Entries are bucketed by their first two SURT host labels, and the cache reloads only when `PRAGMA data_version` or the ledger's own write says so.** `is_excluded` runs for every row of every lane.
+- **The partner feed holds only `{prefix_hmac, from_ts, to_ts}` per active entry, sorted; the key comes from `PASTSEARCH_LEDGER_KEY`, must be at least 16 bytes, and lives only in a closure.** Whoever holds the key can test membership; nobody can read the list without it, and the key never reaches a file, repr or error.
+- **`version()` is a 16-hex-digit hash of the counts, latest ids and newest time; `freshness()` counts active entries by reason and by origin class only.** Every instance on one file agrees, and neither leaks a prefix or an origin's free text.
+- **`needs_recheck` (shared mode only) reads `checked_at`, then `added_at`, then `stored_at`; no readable time, or one more than 60 s in the future, needs a re-check; exactly `recheck_days` old does not.** Same clock-skew tolerance as the store's cache.
+- **The ledger never claims to mirror the Archive's exclusions.** The Archive publishes no exclusion feed; the ledger holds only what the operator was told and what pastsearch observed.
+
+## Licences (`licences.py`, `pastsearch/data/sources.json`)
+
+- **The manifest is a top-level object `{schema_version: 1, about, sources: {id: entry}}`; unknown fields at either level, and `redistributable: "yes"` with licence `unknown`, raise `ValueError` naming the field.** The manifest is written by a person; a typo must not pass.
+- **Every doubt refuses: an unknown source, licence or row source is not redistributable and not served in shared mode; only `serve_local` lets everything through.** Only the operator sees local answers.
+- **`gate` drops a merged row if any lane in its `lanes` is not allowed.** A merged row may carry fields from every lane (`n_users` comes from Delicious).
+- **`lane_allowed(lane, mode)` takes a source id; a lane not in the manifest (`fts`, `cards`, ...) is refused in shared mode with reason `licence`.** Later lanes are named by their source id, or gate their rows with `gate(rows, "serve_shared")`.
+- **SearXNG is `serve_shared: false`.** Its results come from third-party engines whose terms nobody has checked.
+- **Wayback is licence `custom`, `redistributable: "unknown"`, so `gate(rows, "export")` drops Wayback rows** until somebody reads the Archive's terms and updates the manifest.
+- **Delicious is not redistributable and not served in shared mode; HN is held back; DMOZ is CC-BY-3.0; Wikipedia CC-BY-SA-4.0 for link facts; Common Crawl text is never redistributed.** These are the facts in research/BRIEF_CORRECTIONS.md and DESIGN invariant 5.
+- **`terms_checked_on` is null everywhere.** Nobody has read each source's terms yet; the field records when a person does.
+- **`scrub_identifiers` drops per-person keys (`user_id`, `author`, `email`, `ip`, ...) at any depth, ignoring case and punctuation.** Ingest keeps what a page said, not who a bookmarker was.
+- **The packaged manifest is shipped as package data and read through `importlib.resources`.** It then loads from an installed wheel, not only from the source tree.
+
+## Modes (`mode.py`)
+
+- **`mode.py` works on plain values and imports no web framework.** The routes, the MCP tool list, the reading pane and the worker can all use it.
+- **Besides `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Real-IP`, any `X-Forwarded-*`, `Via`, `X-Original-Forwarded-For`, `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `CF-Connecting-IP` and `Fastly-Client-IP` header forces shared, even when empty.** Headers can only take local mode away, never grant it.
+- **An IPv4-mapped loopback peer (`::ffff:127.0.0.1`) counts as loopback; names such as `localhost` or Starlette's `testclient` do not.** A dual-stack socket reports the former; a name is not an address.
+- **`check_startup` reports a public bind without a token, local mode on such a bind, `require_token` with no token, and an unknown mode.** The server refuses to start rather than serve in a mode nobody intended.
+- **`Caps` is a frozen dataclass of seven booleans; `capabilities(mode)` is the table invariant 6 describes.** One place decides what each mode may do.
+
+## Tokens and usage (`keys.py`)
+
+- **Its own SQLite file (`keys.db`, WAL) with `tokens` (SHA-256 of each token, label, plan, created, revoked) and `usage` (counts per token id, plan, UTC day and route).** A token is shown once and never stored in clear.
+- **The usage key includes the plan.** The operator and anonymous callers both have id 0, and their counts must not merge.
+- **The operator's token (from `PASTSEARCH_TOKEN`, passed in by the caller) must be at least 32 characters and is compared as a SHA-256 digest in constant time.** A short token is guessable; the error never repeats it.
+- **Anonymous callers are counted by an HMAC of their /24 (IPv4) or /48 (IPv6) prefix, with a random key held in memory and replaced at each UTC midnight; a missing or non-IP client shares one bucket.** No address or prefix is ever stored, and yesterday's pseudonyms cannot be linked to today's.
+- **Limits are a sliding 60-second window and a UTC day, kept in memory per process; refused calls are not counted; `retry_after_s` is a whole number of seconds, at least 1.** Abuse control, not billing; a restart resets them.
+- **`meter` and `check_limits` refuse a route with `?`, `#`, white space, non-ASCII or more than 200 characters.** Query text can never enter the usage table.
+- **At most 100,000 anonymous pseudonyms are tracked, the least recently seen forgotten first.** A flood of addresses cannot exhaust memory.
+- **A token whose plan was removed still authenticates, with the `anonymous` limits.** Removing a plan must not lock callers out or grant them more.
+
+## Store, schema 3 (`store.py`)
+
+- **The schema change (version 2 to 3):** a new `asks` table (id, asked_at, tool, question); `ask_id` on `pages` and `captures`; `wayback_requests` in `budget`; a new `warc_roots` table. `pages.question` and `captures.question` stay as always-NULL columns, so a migrated file and a new one have the same columns.
+- **Migration runs in one `BEGIN IMMEDIATE` transaction; each distinct (question, added_at) becomes one ask; a failure leaves the version-2 file untouched; a file newer than this pastsearch raises `RuntimeError` and is not written.** An upgrade must never half-happen or downgrade.
+- **`PRAGMA secure_delete=ON`.** Purged questions and pages are overwritten instead of lingering in free pages (the WAL may hold old images until the next checkpoint).
+- **`queue.question` follows the asks retention:** not stored when it is 0, cleared by `Asks.purge`. Otherwise the frontier would keep question text for ever.
+- **`add_page` takes `ask_id=`, so one request records one ask and links many pages; an `ask_id` that is not on record links nothing.** A page row keeps the first ask it was linked to.
+- **The retention cut-off is inclusive, and ask and root ids are never reused (AUTOINCREMENT).** A stale `ask_id` can never point at a newer question.
+- **`budget_spend(..., *, wayback_requests=0)` and `budget_remaining()["wayback_requests"]` (never below 0); every amount must be an `int`.** The daily Archive cap needs a persisted count, and a float was silently truncated before.
+- **`Store.purge(match) -> {pages, captures, links, warc_records_orphaned}` runs in one transaction; a matching page takes its links, FTS entry and sightings with it; a matching sighting goes alone. WARC bytes stay in the day files.** Rewriting a day file would move every offset after it and break pywb's index; nothing points at the orphaned records.
+- **External WARC/ARC roots are indexed in place: `register_warc_root` accepts only a folder in or under `cfg.external_warc_roots` (lexical check, links not followed); rows store `@<root id>/<relative path>`; a missing folder raises `ExternalRootMissing` on read, never on open.** The operator's collections are never copied, moved or written, and an unplugged disk does not stop the store.
+- **`add_indexed_page` needs a readable `capture_ts`, counts as having a body, and never gets a local pywb link.** A record in an archive file always carries its date, and pywb indexes only `warc_root`.
+- **`bulk` joins `ARCHIVE_SOURCES`, and every file is read with `ArchiveIterator(arc2warc=True)`.** ARC files then read like WARC files.
+- **`stats()` adds `external_pages`, `external_roots`, `external_roots_missing` and `asks` (a count, never text).**
+- **`tests/fixtures/tiny.warc.gz` was regenerated by `make_tiny_warc.py` without the question header.** The fixture must match its generator.
+- **Day files written before schema 3 may still hold `X-Pastsearch-Question` headers, and the store never rewrites them.** Offsets and pywb indexes would break; removing them needs a separate rewrite-and-reindex tool (open item for the operator).
+
+## Models (`models.py`)
+
+- **`Hit(page, lane, score, evidence_date, evidence_basis, evidence_count, label, voice, hit_id, extra)` with validation and a JSON-ready `to_dict` (the page's fields plus the hit's).** One page as one lane found it, with the three dates kept apart.
+- **`PERIOD_LABELS` and `PERIOD_EVIDENCE_LABELS` are `dating.PERIOD_ORDER` and `dating.PERIOD_EVIDENCE` themselves (imported, not copied).** One definition; `dating` imports only `util`, so there is no cycle.
+- **`EVIDENCE_BASES = (bookmark, listing, citation, post)`; `url_date` is not one.** An address date is not a human signal; `dating` reads it from its own field.
+- **`evidence_date` must be readable by `util.parse_date` but is kept as given; a blank string means None; `extra` must be a JSON-ready dict and is deep-copied in and out.**
+- **`SOURCES` gains `dmoz`, `wikipedia` and `bulk`, appended.** Existing names keep their places.
+
+## Integration (M1a)
+
+- **`pastsearch config` prints paths inside lists (`external_warc_roots`) as POSIX strings and adds `sources_file` and `bind_is_loopback`.** It crashed on a non-empty list of paths.
+- **`pyproject.toml` declares `[tool.setuptools.package-data] "pastsearch.data" = ["*.json"]`.** Without it the manifest is left out of the wheel. `tests/test_project.py` copies the files a wheel would hold (by the pyproject rules) and loads the manifest from that copy with `python -I`, and fails if any non-Python file in the package is not declared. A real wheel build was not run: the dev venv has no build backend, and nothing is downloaded.
+- **The ledger's test `FakeStore` reports `warc_records_orphaned`, as the real `Store.purge` does,** and the tests that skipped while `surt.py` and `Store.purge` were missing no longer skip.
 
 ## Tests
 
@@ -165,7 +322,17 @@ operator first.
   - The SQLite-over-NFS caution.
   - The Wayback site search has no public API, so it is skipped.
   - The `readme` entry in `pyproject.toml`.
+- **M2 `wayback_client` (from M1a):**
+  - Call `store.budget_spend(wayback_requests=1)` for every request sent to the Archive (CDX, timemap, page; tools and worker), and refuse with `budget_exhausted` (coverage: `skipped_budget`) once `store.budget_remaining()["wayback_requests"]` is 0. Until then the 1,000-a-day default is recorded but not enforced, because no lane sends to the Archive yet.
+  - On every complete (not truncated) CDX answer call `app.exclusions.observe_cdx(url, status, rows, held=[...])`, with the capture times the store held for that URL inside the queried range; run `app.exclusions.filter(rows)` before merging; use `needs_recheck(record, mode, cfg.recheck_days)` before showing a stored quote in shared mode.
+  - DESIGN invariant 7 asks that a `daily_wayback_requests` above 1,000 refuse to start without an `archive_permission.json`; that gate is not built yet (Config allows up to the 50,000 ceiling).
+- **Tools (M1–M3, from M1a):** call `store.asks.record(question, tool=...)` once per request and pass its id (None when retention is 0) as `ask_id` to every `add_page`; build answers with `envelope.ok`/`from_exception` and a `Coverage`; gate rows with `licences.gate(rows, "serve_shared", app.sources)` in shared mode and name lanes by their source id for `lane_allowed`.
+- **Server (M3):** build `KeyStore(cfg.keys_db_path, cfg.plans, operator_token=os.environ.get(TOKEN_ENV))`; refuse to start when `mode.check_startup(cfg, keys.tokens_configured())` reports problems; per request, authenticate the bearer token, take `request_mode(...)`, `capabilities(mode)`, `check_limits` (answer `rate_limited` with `Retry-After`), and `meter` with the route path only (no query string). With `require_token` on, a request without a valid token gets `unauthorized`. Add the end-to-end test DESIGN invariant 6 asks for: a proxied request (TestClient with a forwarding header) is refused local mode.
+- **M1 CLI (from M1a):** commands to review and purge asks (`store.asks.recent`, `store.asks.purge`), to register and list external WARC roots (`store.register_warc_root`, `store.warc_roots`), and to add, lift, export and purge exclusions (`app.exclusions`).
+- **Bulk-ingest lane (from M1a):** walk external WARC/ARC files with warcio (`arc2warc=True`), take offsets from `ArchiveIterator.get_record_offset()`, and call `store.add_indexed_page(page, text, root_id=..., rel_path=..., offset=...)` with a `capture_ts` and, when available, the payload digest.
+- **Reading pane (M3, from M1a):** add `show_withdrawn_pointers: bool = False` to `Config` when the pane calls `voice.visibility`, and pass `{"show_withdrawn_pointers": cfg.show_withdrawn_pointers}`.
 - **The operator:** supply the User-Agent contact before any live run, and run `pytest` once on the 3.12 deployment host.
+- **The operator (from M1a):** day files written before schema 3 may hold `X-Pastsearch-Question` headers; removing them needs a rewrite-and-reindex tool, which is not built. Read each source's terms and fill in `terms_checked_on` (and Wayback's `redistributable`) in `sources.json`. Set `PASTSEARCH_LEDGER_KEY` (at least 16 bytes) before exporting the partner feed.
 
 ## Contract changes from the M0 review
 
@@ -178,3 +345,13 @@ The team contract allows the smallest change a fix needs; these are they.
 - **`Store.has_digest`:** true only when the body (a WARC record) is stored.
 - **`Store.host_fetches_today`:** reads the fetch counter that `record_fetch` adds to, not the pages stored.
 - **`Config`:** the Archive's rates and the per-answer cap are ceilings.
+
+## Contract changes in M1a
+
+- **`Store.add_page`:** the question is never written into the WARC record or onto the row; it is recorded in `asks` and linked by `ask_id`; new keyword `ask_id=`.
+- **`Store.budget_spend` / `budget_remaining`:** new keyword-only `wayback_requests`, and a `wayback_requests` key in the remaining budget; every amount must be an `int`.
+- **`Store.has_digest`:** true also for rows indexed in an external WARC or ARC file (their body is stored, in the operator's file).
+- **`Store` schema 3** (see the Store section above), with an in-place migration from version 2.
+- **`models.SOURCES`:** `dmoz`, `wikipedia` and `bulk` appended. `store.ARCHIVE_SOURCES` gains `bulk`.
+- **`App`:** new attributes `exclusions` and `sources`; `close()` also closes the ledger.
+- **`cli.config_as_dict`:** new keys `sources_file` and `bind_is_loopback`.

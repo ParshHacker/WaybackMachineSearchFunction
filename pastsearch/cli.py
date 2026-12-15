@@ -21,14 +21,30 @@ from pastsearch.config import CONFIG_ENV, Config, load_config
 __all__ = ["config_as_dict", "main"]
 
 
+def _plain(value: Any) -> Any:
+    """``value`` with every ``Path`` (also inside lists and mappings) written as a POSIX string."""
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(item) for item in value]
+    return value
+
+
 def config_as_dict(cfg: Config) -> dict[str, Any]:
-    """The configuration as JSON-ready values, with the derived properties added."""
-    data: dict[str, Any] = {}
-    for key, value in asdict(cfg).items():
-        data[key] = value.as_posix() if isinstance(value, Path) else value
+    """The configuration as JSON-ready values, with the derived properties added.
+
+    Paths, also those in lists such as ``external_warc_roots``, become POSIX
+    strings. Config holds no secret (the token and the ledger key live only in
+    the environment), so nothing here needs hiding.
+    """
+    data: dict[str, Any] = {key: _plain(value) for key, value in asdict(cfg).items()}
     data["db_path"] = cfg.db_path.as_posix()
+    data["sources_file"] = cfg.sources_file.as_posix()
     data["user_agent"] = cfg.user_agent
     data["contact_is_placeholder"] = cfg.contact_is_placeholder
+    data["bind_is_loopback"] = cfg.bind_is_loopback
     return data
 
 

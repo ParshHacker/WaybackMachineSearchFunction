@@ -1,22 +1,46 @@
-"""The page object every tool returns (brief section 6).
+"""The objects every lane and tool returns: ``Page`` (brief section 6) and ``Hit``.
 
 Provenance is part of the data, not of the prose around it: every page says
 where it came from (``source``), when it was crawled (``capture_ts``), when it
 was written if that could be read from the page (``dateline``), and which of
 those its date rests on (``date_basis``). A capture from a later year is
 never period opinion, and ``date_basis`` is how a caller tells the two apart.
+
+A ``Hit`` is one page as one lane found it: the lane's score, the human signal
+that dates it (``evidence_date`` and ``evidence_basis``), and the period label
+code gave it. The three dates (evidence, capture, dateline) stay apart; this
+module never merges them and never computes a label (``dating.py`` does).
+
+This module must never do I/O, make a request, or hold anything but plain,
+JSON-ready values.
 """
 
 from __future__ import annotations
 
+import copy
+import json
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from pastsearch.util import host_of
+from pastsearch.dating import PERIOD_EVIDENCE, PERIOD_ORDER
+from pastsearch.util import host_of, parse_date
 
-__all__ = ["DATE_BASES", "SOURCES", "Page", "date_basis_for"]
+__all__ = [
+    "DATE_BASES",
+    "EVIDENCE_BASES",
+    "PERIOD_EVIDENCE_LABELS",
+    "PERIOD_LABELS",
+    "SOURCES",
+    "Hit",
+    "Page",
+    "date_basis_for",
+]
 
-# Where a page came from. "local" is the pastsearch store itself.
+# Where a page came from. "local" is the pastsearch store itself; "bulk" is a
+# collection the operator downloaded and indexed in place (Common Crawl, the
+# GeoCities torrent, ...); "dmoz" and "wikipedia" are the directory and link
+# sources. New names are only ever appended.
 SOURCES: tuple[str, ...] = (
     "live",
     "local",
@@ -26,10 +50,22 @@ SOURCES: tuple[str, ...] = (
     "delicious",
     "hn",
     "searxng",
+    "dmoz",
+    "wikipedia",
+    "bulk",
 )
 
 # What a page's date rests on, from strongest to weakest.
 DATE_BASES: tuple[str, ...] = ("dateline", "capture", "bookmark", "unknown")
+
+# Period labels (DESIGN section 2, invariant 3), strongest first, and the
+# three that count as period evidence. dating.py owns them; these are the same
+# objects, so the two modules can never disagree.
+PERIOD_LABELS: tuple[str, ...] = PERIOD_ORDER
+PERIOD_EVIDENCE_LABELS: tuple[str, ...] = PERIOD_EVIDENCE
+
+# What kind of human signal an ``evidence_date`` records (None: no such signal).
+EVIDENCE_BASES: tuple[str, ...] = ("bookmark", "listing", "citation", "post")
 
 
 @dataclass
@@ -75,6 +111,108 @@ class Page:
         """A JSON-ready dict of every field; ``lanes`` is ``[source]`` when none were recorded."""
         data = asdict(self)
         data["lanes"] = list(self.lanes) if self.lanes else [self.source]
+        return data
+
+
+@dataclass
+class Hit:
+    """One page as one lane found it; the unit every lane returns and ranking orders.
+
+    ``lane`` names the lane (a non-empty string), ``score`` is the lane's own
+    score (finite; higher is better). ``evidence_date`` is when a human signal
+    was made (a bookmark, a directory listing, a citation, a post), kept apart
+    from the page's ``capture_ts`` and ``dateline``; ``evidence_basis`` says
+    which kind of signal it is (one of ``EVIDENCE_BASES``, or None) and
+    ``evidence_count`` how many such signals there are. ``label`` is the
+    period label code computed (one of ``PERIOD_LABELS``; ``U`` until then).
+    ``voice`` is the voice key of the page's author, ``hit_id`` a stable id
+    for trails, and ``extra`` lane-specific JSON-ready values.
+
+    Bad values raise ``ValueError``: a ``page`` that is not a Page, an empty
+    lane, a score that is not a finite number, an unreadable
+    ``evidence_date``, an unknown basis or label, a negative or non-integer
+    count, and an ``extra`` that is not a JSON-serialisable dict with string
+    keys. ``extra`` is copied, so the caller's dict is never shared.
+    """
+
+    page: Page
+    lane: str
+    score: float = 0.0
+    evidence_date: str | None = None
+    evidence_basis: str | None = None
+    evidence_count: int = 0
+    label: str = "U"
+    voice: str = ""
+    hit_id: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.page, Page):
+            raise ValueError(f"Hit.page must be a Page, got {type(self.page).__name__}")
+        if not isinstance(self.lane, str) or not self.lane.strip():
+            raise ValueError(f"Hit.lane must be a non-empty string, got {self.lane!r}")
+        self.lane = self.lane.strip()
+        if isinstance(self.score, bool) or not isinstance(self.score, int | float):
+            raise ValueError(f"Hit.score must be a number, got {self.score!r}")
+        self.score = float(self.score)
+        if not math.isfinite(self.score):
+            raise ValueError(f"Hit.score must be finite, got {self.score!r}")
+        if isinstance(self.evidence_date, str) and not self.evidence_date.strip():
+            self.evidence_date = None
+        if self.evidence_date is not None:
+            if not isinstance(self.evidence_date, str) or parse_date(self.evidence_date) is None:
+                raise ValueError(
+                    f"Hit.evidence_date must be a readable date, got {self.evidence_date!r}"
+                )
+            self.evidence_date = self.evidence_date.strip()
+        if self.evidence_basis is not None and self.evidence_basis not in EVIDENCE_BASES:
+            raise ValueError(
+                f"Hit.evidence_basis must be None or one of {EVIDENCE_BASES}, "
+                f"got {self.evidence_basis!r}"
+            )
+        if (
+            isinstance(self.evidence_count, bool)
+            or not isinstance(self.evidence_count, int)
+            or self.evidence_count < 0
+        ):
+            raise ValueError(
+                f"Hit.evidence_count must be a whole number >= 0, got {self.evidence_count!r}"
+            )
+        if self.label not in PERIOD_LABELS:
+            raise ValueError(f"Hit.label must be one of {PERIOD_LABELS}, got {self.label!r}")
+        for name in ("voice", "hit_id"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"Hit.{name} must be a string, got {getattr(self, name)!r}")
+        if not isinstance(self.extra, dict) or not all(isinstance(k, str) for k in self.extra):
+            raise ValueError("Hit.extra must be a dict with string keys")
+        try:
+            json.dumps(self.extra, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Hit.extra must be JSON-serialisable: {exc}") from None
+        self.extra = copy.deepcopy(self.extra)
+
+    @property
+    def is_period_evidence(self) -> bool:
+        """True when the label is one of ``PERIOD_EVIDENCE_LABELS`` (P1, P2, E)."""
+        return self.label in PERIOD_EVIDENCE_LABELS
+
+    def to_dict(self) -> dict[str, Any]:
+        """The page's ``to_dict()`` plus every Hit field (``extra`` under "extra"); JSON-ready.
+
+        The result is a fresh copy: changing it never changes the Hit.
+        """
+        data = self.page.to_dict()
+        data.update(
+            lane=self.lane,
+            score=self.score,
+            evidence_date=self.evidence_date,
+            evidence_basis=self.evidence_basis,
+            evidence_count=self.evidence_count,
+            label=self.label,
+            voice=self.voice,
+            hit_id=self.hit_id,
+            extra=copy.deepcopy(self.extra),
+        )
         return data
 
 

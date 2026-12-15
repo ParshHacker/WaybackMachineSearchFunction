@@ -9,8 +9,10 @@ and dates are fixed), and the test suite checks that the committed file has the
 same decompressed bytes as a fresh run. The pages use reserved example names.
 
 Records, in order: one ``warcinfo``, then two ``response`` records:
-a 2009 blog post with a dateline and a blogroll (with an X-Pastsearch-Question
-header), and a 2010 home page.
+a 2009 blog post with a dateline and a blogroll, and a 2010 home page. Like
+every record pastsearch writes since schema 3, neither carries the question
+that caused the fetch (no ``X-Pastsearch-Question`` header): questions live in
+the store's ``asks`` table only.
 """
 
 from __future__ import annotations
@@ -26,7 +28,6 @@ FIXTURE = Path(__file__).with_name("tiny.warc.gz")
 
 BLOG_URL = "http://blog.example.com/2009/05/remembering-netscape.html"
 BLOG_DATE = "2009-05-03T10:20:30Z"
-BLOG_QUESTION = "what did people think of Netscape in 2009?"
 BLOG_HTML = b"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -108,7 +109,7 @@ def build(path: Path) -> list[int]:
             BLOG_DATE,
             _BLOG_ID,
             BLOG_HTML,
-            {"X-Pastsearch-Question": BLOG_QUESTION, "X-Pastsearch-Source": "wayback"},
+            {"X-Pastsearch-Source": "wayback"},
         )
     )
 

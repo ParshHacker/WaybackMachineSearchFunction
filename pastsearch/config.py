@@ -11,18 +11,32 @@ top, in this order (a later layer wins):
 3. environment variables ``PASTSEARCH_<FIELD>`` (upper case), for example
    ``PASTSEARCH_CONTACT`` or ``PASTSEARCH_CDX_PER_MINUTE``. Their text is
    coerced to the field's type: booleans accept ``1/0``, ``true/false``,
-   ``yes/no``, ``on/off``; lists are comma-separated; paths may start with
-   ``~``. An empty variable counts as not set, so a blank entry in a compose
-   file can never wipe the deny list; clear a list in the YAML file instead.
+   ``yes/no``, ``on/off``; lists are comma-separated; lists of paths
+   (``external_warc_roots``) are separated by the operating system's path
+   separator (``os.pathsep``: ``:`` on Linux, ``;`` on Windows); paths may
+   start with ``~``. An empty variable counts as not set, so a blank entry in
+   a compose file can never wipe the deny list; clear a list in the YAML file
+   instead. ``plans`` is a nested mapping and is read from the YAML file
+   only; ``PASTSEARCH_PLANS`` is refused rather than silently ignored.
 
-The four derived paths (``data_root``, ``warc_root``, ``delicious_root``,
-``wishlist_path``) follow ``archive_root`` (and ``wishlist_path`` follows
-``data_root``) unless they are set themselves. ``dataclasses.replace`` copies
-the derived values as they are; pass them as ``None`` to derive them again.
+The six derived paths (``data_root``, ``warc_root``, ``delicious_root``,
+``wishlist_path``, ``ledger_path``, ``keys_db_path``) follow ``archive_root``
+(and the last three follow ``data_root``) unless they are set themselves.
+``dataclasses.replace`` copies the derived values as they are; pass them as
+``None`` to derive them again.
+
+This module must never hold or reveal a secret. ``PASTSEARCH_TOKEN`` (the
+operator's access token, ``TOKEN_ENV``) and ``PASTSEARCH_LEDGER_KEY`` (the
+HMAC key of the exclusion feed, ``LEDGER_KEY_ENV``) live in the environment
+only: no ``Config`` field, ``repr`` or error message ever carries their
+values, and the modules that need them read them from the environment
+themselves. This module also never touches the file system beyond reading
+the YAML file it is asked for, and never makes a network request.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 import re
@@ -30,6 +44,7 @@ import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -42,12 +57,21 @@ __all__ = [
     "CONFIG_ENV",
     "CONTACT_PLACEHOLDER",
     "DEFAULT_DENY_HOSTS",
+    "DEFAULT_PLANS",
     "DEFAULT_SHALLOW_PATTERNS",
     "ENV_PREFIX",
+    "LEDGER_KEY_ENV",
     "MAX_CDX_PER_MINUTE",
+    "MAX_DAILY_WAYBACK_REQUESTS",
+    "MAX_LANE_PER_SECOND",
     "MAX_PER_ANSWER_CAP",
     "MAX_TOOL_FETCH_PER_SECOND",
     "MAX_WORKER_FETCH_PER_SECOND",
+    "MODES",
+    "PACKAGED_SOURCES_PATH",
+    "PLAN_LIMIT_KEYS",
+    "REQUIRED_PLANS",
+    "TOKEN_ENV",
     "Config",
     "load_config",
 ]
@@ -55,12 +79,47 @@ __all__ = [
 ENV_PREFIX = "PASTSEARCH_"
 CONFIG_ENV = "PASTSEARCH_CONFIG"
 
+# Secrets: read from the environment by the modules that need them, never a
+# Config field, never in a repr or an error message, never in the YAML file.
+TOKEN_ENV = "PASTSEARCH_TOKEN"
+LEDGER_KEY_ENV = "PASTSEARCH_LEDGER_KEY"
+_SECRET_ENVS = frozenset({TOKEN_ENV, LEDGER_KEY_ENV})
+
+# "shared" (the default): other people may reach the server. "local": only
+# the operator. Whether "local" is actually granted (loopback bind, a token,
+# no forwarding headers) is decided by mode.py, not here.
+MODES: tuple[str, ...] = ("shared", "local")
+
 # The Archive's pace (brief section 5) is a ceiling, not a suggestion: a
 # configuration may go slower, never faster. net.py uses the same numbers.
 MAX_CDX_PER_MINUTE = 24.0
 MAX_TOOL_FETCH_PER_SECOND = 2.0
 MAX_WORKER_FETCH_PER_SECOND = 1.0
 MAX_PER_ANSWER_CAP = 6
+MAX_DAILY_WAYBACK_REQUESTS = 50000
+
+# The other public archives (Arquivo.pt, HN search, the Common Crawl index)
+# get a polite pace too; no configuration may push a lane past this.
+MAX_LANE_PER_SECOND = 5.0
+
+# Limits on callers of THIS server (not on the archives), per plan: requests
+# per minute and per day, 0 meaning unlimited. They are placeholders for the
+# operator to tune; keys.py enforces them. "anonymous" and "operator" must
+# always exist.
+PLAN_LIMIT_KEYS: tuple[str, ...] = ("per_minute", "per_day")
+REQUIRED_PLANS: tuple[str, ...] = ("anonymous", "operator")
+DEFAULT_PLANS: Mapping[str, Mapping[str, int]] = MappingProxyType(
+    {
+        "anonymous": MappingProxyType({"per_minute": 30, "per_day": 2000}),
+        "free": MappingProxyType({"per_minute": 60, "per_day": 10000}),
+        "research": MappingProxyType({"per_minute": 120, "per_day": 50000}),
+        "commercial": MappingProxyType({"per_minute": 300, "per_day": 200000}),
+        "operator": MappingProxyType({"per_minute": 0, "per_day": 0}),
+    }
+)
+
+# The source registry shipped with the package, used while sources_path is None.
+PACKAGED_SOURCES_PATH = Path(__file__).resolve().parent / "data" / "sources.json"
 
 # The User-Agent must carry a way to reach the operator (brief section 5). Until
 # the operator supplies one, this reserved, undeliverable address stands in.
@@ -89,7 +148,16 @@ DEFAULT_SHALLOW_PATTERNS: tuple[str, ...] = (
     r"/threads?/",
 )
 
-_DERIVED_PATHS = ("data_root", "warc_root", "delicious_root", "wishlist_path")
+_DERIVED_PATHS = (
+    "data_root",
+    "warc_root",
+    "delicious_root",
+    "wishlist_path",
+    "ledger_path",
+    "keys_db_path",
+)
+# Fields that the environment may not set (nested values belong in YAML).
+_YAML_ONLY = frozenset({"plans"})
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
 
 
@@ -142,6 +210,49 @@ class Config:
     enable_hn: bool = True
     enable_commoncrawl: bool = True
 
+    # Deployment: who may reach the server, and where it listens. Whether
+    # "local" is granted at run time is mode.py's decision (DESIGN section 2).
+    mode: str = "shared"
+    bind_host: str = "127.0.0.1"
+    bind_port: int = 8000
+    require_token: bool = False
+
+    # The Wayback budget for a whole day (a ceiling like the other Archive
+    # limits); 0 means no request to the Archive is ever sent.
+    daily_wayback_requests: int = 1000
+    worker_enabled: bool = False
+
+    # Questions are kept this many days for the operator's review; 0 means
+    # they are never recorded.
+    asks_retention_days: int = 30
+
+    # Folders of WARC or ARC files indexed where they lie (never copied).
+    external_warc_roots: list[Path] = field(default_factory=list)
+
+    # More derived paths (data_root / "ledger.db", data_root / "keys.db").
+    ledger_path: Path = None  # type: ignore[assignment]
+    keys_db_path: Path = None  # type: ignore[assignment]
+    # None means the packaged registry, PACKAGED_SOURCES_PATH.
+    sources_path: Path | None = None
+
+    # Per-plan limits on callers of this server (see DEFAULT_PLANS). YAML only.
+    plans: dict[str, dict[str, int]] = field(default_factory=lambda: _copy_plans(DEFAULT_PLANS))
+
+    # Quoting in shared mode (DESIGN section 2): the longest quote in words and
+    # as a share of the page's words, quotes per result and per voice.
+    quote_max_words: int = 25
+    quote_max_fraction: float = 0.10
+    quotes_per_result: int = 1
+    quotes_per_voice: int = 3
+    # A stored quote whose last CDX confirmation is older than this is re-checked.
+    recheck_days: int = 30
+
+    # Pace for the other public archives, requests per second (at most 5).
+    arquivo_per_second: float = 1.0
+    hn_per_second: float = 1.0
+    commoncrawl_per_second: float = 1.0
+    enable_delicious: bool = True
+
     def __post_init__(self) -> None:
         self.archive_root = _as_path(self.archive_root)
         self.models_root = _as_path(self.models_root)
@@ -158,6 +269,15 @@ class Config:
         self.searxng_url = _clean_url(self.searxng_url)
         self.pywb_url = _clean_url(self.pywb_url)
         self.pywb_collection = (self.pywb_collection or "").strip().strip("/")
+        self.ledger_path = _as_path(self.ledger_path, self.data_root / "ledger.db")
+        self.keys_db_path = _as_path(self.keys_db_path, self.data_root / "keys.db")
+        self.sources_path = None if self.sources_path is None else _as_path(self.sources_path)
+        self.external_warc_roots = _as_path_list(self.external_warc_roots, "external_warc_roots")
+        if isinstance(self.mode, str):
+            self.mode = self.mode.strip().lower()
+        if isinstance(self.bind_host, str):
+            self.bind_host = self.bind_host.strip()
+        self.plans = _check_plans(self.plans)
         self._validate()
 
     # ------------------------------------------------------------------ derived
@@ -189,6 +309,37 @@ class Config:
         if domain.endswith((".invalid", ".example", ".localhost")):
             return True
         return host_matches(domain, ["example.com", "example.net", "example.org"])
+
+    @property
+    def bind_is_loopback(self) -> bool:
+        """True when ``bind_host`` reaches this machine only.
+
+        That is any IPv4 address in 127.0.0.0/8, the IPv6 address ``::1``
+        (brackets allowed) and the name ``localhost`` (any case, an optional
+        trailing dot). Every other name, including ``0.0.0.0``, ``::``, an
+        IPv4-mapped IPv6 address and subdomains of ``localhost``, is not, so a
+        doubtful value never counts as loopback.
+        """
+        host = self.bind_host.strip()
+        if host.startswith("[") and host.endswith("]"):  # brackets belong to IPv6 only
+            try:
+                return ipaddress.IPv6Address(host[1:-1]) == _IPV6_LOOPBACK
+            except ValueError:
+                return False
+        if host.lower().removesuffix(".") == "localhost":
+            return True
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if isinstance(address, ipaddress.IPv4Address):
+            return address in _IPV4_LOOPBACK
+        return address == _IPV6_LOOPBACK
+
+    @property
+    def sources_file(self) -> Path:
+        """The source registry in use: ``sources_path``, else the packaged one."""
+        return self.sources_path if self.sources_path is not None else PACKAGED_SOURCES_PATH
 
     def is_shallow(self, url: str) -> bool:
         """True when ``url`` is a forum-thread page by ``shallow_patterns`` (no expansion past it)."""
@@ -259,8 +410,118 @@ class Config:
                 re.compile(pattern)
             except (re.error, TypeError) as exc:
                 problems.append(f"shallow_patterns: {pattern!r} is not a valid regex ({exc})")
+        problems.extend(self._new_problems())
         if problems:
             raise ValueError("invalid configuration: " + "; ".join(problems))
+
+    def _new_problems(self) -> list[str]:
+        """Problems with the deployment, budget, quote and lane settings (type-checked)."""
+        problems: list[str] = []
+        if self.mode not in MODES:
+            problems.append(f"mode must be one of {', '.join(MODES)}, got {self.mode!r}")
+        if not isinstance(self.bind_host, str) or not self.bind_host:
+            problems.append("bind_host must be a non-empty host name or address")
+        whole_numbers = (
+            # (name, lowest allowed, highest allowed or None, why the ceiling)
+            ("bind_port", 1, 65535, ""),
+            (
+                "daily_wayback_requests",
+                0,
+                MAX_DAILY_WAYBACK_REQUESTS,
+                ", the Internet Archive's limit (brief §5)",
+            ),
+            ("asks_retention_days", 0, None, ""),
+            ("recheck_days", 1, None, ""),
+            ("quote_max_words", 1, None, ""),
+            ("quotes_per_result", 1, None, ""),
+            ("quotes_per_voice", 1, None, ""),
+        )
+        for name, low, high, why in whole_numbers:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                problems.append(f"{name} must be a whole number, got {value!r}")
+            elif value < low:
+                problems.append(f"{name} must be at least {low}")
+            elif high is not None and value > high:
+                problems.append(f"{name} must not exceed {high}{why}")
+        fractions = (
+            # (name, exclusive lower bound, inclusive upper bound)
+            ("quote_max_fraction", 0.0, 1.0),
+            ("arquivo_per_second", 0.0, MAX_LANE_PER_SECOND),
+            ("hn_per_second", 0.0, MAX_LANE_PER_SECOND),
+            ("commoncrawl_per_second", 0.0, MAX_LANE_PER_SECOND),
+        )
+        for name, above, at_most in fractions:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                problems.append(f"{name} must be a number, got {value!r}")
+            elif not above < value <= at_most:  # NaN fails this too
+                problems.append(f"{name} must be above {above:g} and at most {at_most:g}")
+        for name in ("require_token", "worker_enabled", "enable_delicious"):
+            if not isinstance(getattr(self, name), bool):
+                problems.append(f"{name} must be true or false")
+        return problems
+
+
+_IPV4_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+
+
+def _copy_plans(plans: Mapping[str, Mapping[str, int]]) -> dict[str, dict[str, int]]:
+    """Plain, unshared dict copies of a plans mapping (no validation)."""
+    return {name: dict(limits) for name, limits in plans.items()}
+
+
+def _check_plans(value: object) -> dict[str, dict[str, int]]:
+    """``value`` as validated plans: a fresh dict of name -> {per_minute, per_day}.
+
+    Raises ValueError unless every name is non-empty text, every plan is a
+    mapping with exactly the keys in PLAN_LIMIT_KEYS holding whole numbers
+    of at least 0, and every name in REQUIRED_PLANS is present.
+    """
+    prefix = "invalid configuration: plans"
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{prefix} must be a mapping of plan name to limits, got {value!r}")
+    plans: dict[str, dict[str, int]] = {}
+    for name, limits in value.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{prefix}: a plan name must be non-empty text, got {name!r}")
+        if not isinstance(limits, Mapping):
+            raise ValueError(f"{prefix}: {name} must be a mapping of limits, got {limits!r}")
+        if set(limits) != set(PLAN_LIMIT_KEYS):
+            got = ", ".join(sorted(str(key) for key in limits)) or "none"
+            raise ValueError(
+                f"{prefix}: {name} must have exactly the keys {', '.join(PLAN_LIMIT_KEYS)}, "
+                f"got {got}"
+            )
+        checked: dict[str, int] = {}
+        for key in PLAN_LIMIT_KEYS:
+            number = limits[key]
+            if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+                raise ValueError(
+                    f"{prefix}: {name}.{key} must be a whole number of at least 0 "
+                    f"(0 means unlimited), got {number!r}"
+                )
+            checked[key] = number
+        plans[name] = checked
+    missing = [name for name in REQUIRED_PLANS if name not in plans]
+    if missing:
+        raise ValueError(f"{prefix}: the plan(s) {', '.join(missing)} must be present")
+    return plans
+
+
+def _as_path_list(value: object, name: str) -> list[Path]:
+    """``value`` (a list or tuple of paths or path text) as a fresh list of Paths."""
+    if not isinstance(value, list | tuple):
+        raise ValueError(f"invalid configuration: {name} must be a list of paths, got {value!r}")
+    out: list[Path] = []
+    for item in value:
+        if isinstance(item, str) and not item.strip():
+            raise ValueError(f"invalid configuration: {name} must not contain a blank path")
+        if not isinstance(item, str | os.PathLike):
+            raise ValueError(f"invalid configuration: {name}: not a path: {item!r}")
+        out.append(Path(item.strip() if isinstance(item, str) else item).expanduser())
+    return out
 
 
 def _as_path(value: object, default: Path | None = None) -> Path:
@@ -288,7 +549,9 @@ def _field_kinds() -> dict[str, str]:
     kinds: dict[str, str] = {}
     for item in fields(Config):
         hint = hints[item.name]
-        if item.name in _DERIVED_PATHS:
+        if ENV_PREFIX + item.name.upper() in _SECRET_ENVS:  # pragma: no cover  (a guard)
+            raise TypeError(f"Config.{item.name}: a secret must never be a Config field")
+        if item.name in _DERIVED_PATHS or hint == (Path | None):
             kind = "optpath"
         elif hint is bool:
             kind = "bool"
@@ -304,6 +567,10 @@ def _field_kinds() -> dict[str, str]:
             kind = "list"
         elif hint == (str | None):
             kind = "optstr"
+        elif hint == list[Path]:
+            kind = "pathlist"
+        elif hint == dict[str, dict[str, int]]:
+            kind = "plans"
         else:  # a new field with a new type must teach _coerce about it
             raise TypeError(f"Config.{item.name}: no coercion for type {hint!r}")
         kinds[item.name] = kind
@@ -320,7 +587,7 @@ def _coerce(kind: str, value: Any, origin: str) -> Any:
     if value is None or (isinstance(value, str) and not value.strip()):
         if kind in ("optstr", "optpath"):
             return None
-        if kind == "list":
+        if kind in ("list", "pathlist"):
             return []
         if kind == "str" and isinstance(value, str):
             return ""
@@ -397,6 +664,31 @@ def _coerce(kind: str, value: Any, origin: str) -> Any:
                 out.append(text)
         return out
 
+    if kind == "pathlist":
+        parts: list[Any]
+        if isinstance(value, str):
+            parts = value.split(os.pathsep)
+        elif isinstance(value, list | tuple):
+            parts = list(value)
+        else:
+            raise ValueError(
+                f"{origin}: expected a list of paths, or paths separated by {os.pathsep!r}, "
+                f"got {value!r}"
+            )
+        paths: list[Path] = []
+        for part in parts:
+            if not isinstance(part, str | os.PathLike):
+                raise ValueError(f"{origin}: expected a path, got {part!r}")
+            if isinstance(part, str) and not part.strip():
+                continue
+            paths.append(Path(part.strip() if isinstance(part, str) else part).expanduser())
+        return paths
+
+    if kind == "plans":
+        if isinstance(value, Mapping):
+            return value  # Config checks names, keys and numbers
+        raise ValueError(f"{origin}: expected a mapping of plan name to limits, got {value!r}")
+
     raise TypeError(f"{origin}: unknown kind {kind!r}")  # pragma: no cover
 
 
@@ -410,6 +702,16 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a mapping of setting names to values")
+    secrets = sorted(
+        str(key)
+        for key in data
+        if isinstance(key, str) and ENV_PREFIX + key.upper() in _SECRET_ENVS
+    )
+    if secrets:  # name the key and where it belongs; never echo the value
+        raise ValueError(
+            f"{path}: {', '.join(secrets)} is a secret and is never read from a file; "
+            f"set it in the environment ({', '.join(sorted(_SECRET_ENVS))}) instead"
+        )
     unknown = sorted(str(key) for key in data if key not in _KINDS)
     if unknown:
         raise ValueError(
@@ -429,6 +731,11 @@ def load_config(
     ``path`` when given, else the one ``PASTSEARCH_CONFIG`` names in ``env``.
     Raises ``ValueError`` for an unknown key or a value of the wrong type, and
     ``FileNotFoundError`` when the named file does not exist.
+
+    The secrets ``PASTSEARCH_TOKEN`` and ``PASTSEARCH_LEDGER_KEY`` are not
+    settings: they are ignored here without error, and their values never
+    reach the result or an error message. ``PASTSEARCH_PLANS`` raises
+    ``ValueError``, because plans are read from the YAML file only.
     """
     environ: Mapping[str, str] = os.environ if env is None else env
     values: dict[str, Any] = {}
@@ -442,6 +749,8 @@ def load_config(
         raw = environ.get(key)
         if raw is None or not raw.strip():
             continue
+        if name in _YAML_ONLY:
+            raise ValueError(f"environment variable {key}: {name} can be set only in the YAML file")
         values[name] = _coerce(kind, raw, f"environment variable {key}")
 
     return Config(**values)

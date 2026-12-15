@@ -1,12 +1,18 @@
-"""Tests for pastsearch.store: SQLite + FTS5, the WARC day files, caches, queue, budgets."""
+"""Tests for pastsearch.store: SQLite + FTS5, the WARC day files, caches, queue, budgets,
+asks (questions kept out of WARC files), purge, and the schema 2 to 3 migration.
+
+External WARC and ARC files indexed in place are tested in test_store_external.py.
+"""
 
 from __future__ import annotations
 
 import gzip
 import importlib.util
+import math
 import os
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -16,9 +22,9 @@ from warcio.archiveiterator import ArchiveIterator
 
 from pastsearch.config import Config
 from pastsearch.models import Page
-from pastsearch.store import ARCHIVE_SOURCES, QUEUE_STATES, Store, fts_query
-from pastsearch.util import sha1_b32
-from tests.helpers import DAY, FakeClock
+from pastsearch.store import ARCHIVE_SOURCES, QUEUE_STATES, SCHEMA_VERSION, Store, fts_query
+from pastsearch.util import host_of, sha1_b32, to_iso, url_key
+from tests.helpers import DAY, T0, FakeClock
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TINY_WARC = FIXTURES / "tiny.warc.gz"
@@ -82,12 +88,12 @@ def test_schema_creation_is_idempotent(cfg: Config, clock: FakeClock) -> None:
         }
         tables = (
             "pages", "pages_fts", "links", "cdx_cache", "queue", "budget", "meta", "captures",
-            "host_fetches",
+            "host_fetches", "asks", "warc_roots",
         )  # fmt: skip
         for table in tables:
             assert table in names
         assert {"pages_fts_ai", "pages_fts_ad", "pages_fts_au"} <= names
-        assert second.meta_get("schema_version") == 2
+        assert second.meta_get("schema_version") == 3
         mode = second._conn.execute("PRAGMA journal_mode").fetchone()[0]  # noqa: SLF001
         assert mode.lower() == "wal"
     finally:
@@ -107,7 +113,7 @@ def test_pages_table_has_the_contract_columns(store: Store) -> None:
     assert columns == [
         "id", "url", "url_key", "host", "title", "text", "capture_ts", "dateline", "date_basis",
         "digest", "source", "warc_path", "warc_offset", "question", "added_at", "depth", "seeded",
-        "useful", "origin_replay_url",
+        "useful", "origin_replay_url", "ask_id",
     ]  # fmt: skip
 
 
@@ -158,7 +164,10 @@ def test_add_page_round_trip_through_the_warc(store: Store, cfg: Config) -> None
     assert row["url_key"] == "com,example)/2009/netscape.html"
     assert row["host"] == "example.com"
     assert row["depth"] == 1 and row["useful"] == pytest.approx(0.8) and row["seeded"] == 0
-    assert row["question"] == "Qué pensaban de Netscape? X-Injected: no"
+    # The question is not on the row: it is an ask the row points at.
+    assert row["question"] is None
+    ask = store.asks.get(row["ask_id"])
+    assert ask is not None and ask["question"] == "Qué pensaban de Netscape? X-Injected: no"
     assert row["origin_replay_url"] == page.replay_url
 
     record = store.read_warc_record(row["warc_path"], row["warc_offset"])
@@ -169,8 +178,8 @@ def test_add_page_round_trip_through_the_warc(store: Store, cfg: Config) -> None
     assert wh["WARC-Target-URI"] == page.url  # the original URL, untouched
     assert wh["WARC-Date"] == "2009-04-15T12:30:00Z"  # the capture, not the day of writing
     assert wh["WARC-Payload-Digest"] == "sha1:" + sha1_b32(raw)
-    assert wh["X-Pastsearch-Question"] == "Qué pensaban de Netscape? X-Injected: no"
-    assert "X-Injected" not in wh  # a newline in the question cannot forge a header
+    assert "X-Pastsearch-Question" not in wh  # questions never reach a WARC file
+    assert "X-Injected" not in wh
     assert wh["X-Pastsearch-Source"] == "wayback"
     assert wh["X-Pastsearch-Origin-Replay-URL"] == page.replay_url
     names = [name.lower() for name, _ in record["http_headers"]]
@@ -358,7 +367,8 @@ def test_fixture_warc_is_readable(store: Store) -> None:
     assert blog["body"] == generator.BLOG_HTML
     assert blog["warc_headers"]["WARC-Target-URI"] == generator.BLOG_URL
     assert blog["warc_headers"]["WARC-Date"] == generator.BLOG_DATE
-    assert blog["warc_headers"]["X-Pastsearch-Question"] == generator.BLOG_QUESTION
+    assert "X-Pastsearch-Question" not in blog["warc_headers"]
+    assert blog["warc_headers"]["X-Pastsearch-Source"] == "wayback"
     assert blog["warc_headers"]["WARC-Payload-Digest"] == "sha1:" + sha1_b32(generator.BLOG_HTML)
     assert warc_dates(TINY_WARC, found[1][1]) == [generator.BLOG_DATE]
 
@@ -573,25 +583,41 @@ def test_queue_ordering_scores_states_and_counts(store: Store, clock: FakeClock)
 def test_budget_is_per_utc_day_and_never_negative(cfg: Config, clock: FakeClock) -> None:
     clock.now = datetime(2026, 3, 1, 23, 59, 58, tzinfo=UTC).timestamp()
     with Store(cfg, clock=clock) as store:
-        full = {"cdx_rows": cfg.daily_cdx_rows, "fetches": cfg.daily_fetches}
+        full = {
+            "cdx_rows": cfg.daily_cdx_rows,
+            "fetches": cfg.daily_fetches,
+            "wayback_requests": cfg.daily_wayback_requests,
+        }
         assert store.budget_remaining() == full
         store.budget_spend(cdx_rows=150, fetches=3)
-        store.budget_spend(fetches=2)
+        store.budget_spend(fetches=2, wayback_requests=7)
+        store.budget_spend(wayback_requests=3)
         assert store.budget_remaining() == {
             "cdx_rows": cfg.daily_cdx_rows - 150,
             "fetches": cfg.daily_fetches - 5,
+            "wayback_requests": cfg.daily_wayback_requests - 10,
         }
         assert store.budget_remaining("2026-03-01") == store.budget_remaining()
         clock.advance(4)  # 00:00:02 on the next UTC day
         assert store.budget_remaining() == full
         assert store.budget_remaining(day="2026-03-01")["fetches"] == cfg.daily_fetches - 5
 
-        store.budget_spend(cdx_rows=cfg.daily_cdx_rows + 999, fetches=cfg.daily_fetches * 3)
-        assert store.budget_remaining() == {"cdx_rows": 0, "fetches": 0}
+        store.budget_spend(
+            cdx_rows=cfg.daily_cdx_rows + 999,
+            fetches=cfg.daily_fetches * 3,
+            wayback_requests=cfg.daily_wayback_requests + 1,
+        )
+        assert store.budget_remaining() == {"cdx_rows": 0, "fetches": 0, "wayback_requests": 0}
         store.budget_spend(cdx_rows=1, day="2026-01-15")
         assert store.budget_remaining("2026-01-15")["cdx_rows"] == cfg.daily_cdx_rows - 1
-        with pytest.raises(ValueError):
-            store.budget_spend(cdx_rows=-1)
+        store.budget_spend(wayback_requests=4, day="2026-01-15")
+        assert store.budget_remaining("2026-01-15")["wayback_requests"] == (
+            cfg.daily_wayback_requests - 4
+        )
+        for bad in ({"cdx_rows": -1}, {"wayback_requests": -1}, {"fetches": 1.5},
+                    {"wayback_requests": True}):  # fmt: skip
+            with pytest.raises(ValueError):
+                store.budget_spend(**bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
             store.budget_remaining("someday")
 
@@ -1190,3 +1216,552 @@ def test_two_stores_writing_at_once_keep_every_record_whole(cfg: Config) -> None
             assert record["warc_headers"]["WARC-Target-URI"] == row["url"]
         walked = _walk(cfg.warc_root / DAY_FILE)
         assert sum(1 for kind, _ in walked if kind == "response") == len(rows)
+
+
+# --------------------------------------------------------------------- asks
+
+QUESTION = "what did people think of netbooks in 2008? zanzibarquill"
+
+
+def _day_files_decompressed(root: Path) -> bytes:
+    """Every record of every day file, decompressed (each record is its own gzip member)."""
+    return b"".join(gzip.decompress(path.read_bytes()) for path in sorted(root.rglob("*.warc.gz")))
+
+
+def _count(store: Store, sql: str) -> int:
+    return int(store._conn.execute(sql).fetchone()[0])  # noqa: SLF001
+
+
+def test_no_warc_record_carries_the_question(store: Store, cfg: Config) -> None:
+    raw = html("Netbooks", "an eee pc review")
+    add(store, "http://a.example.com/eee", "an eee pc review", raw=raw, question=QUESTION)
+    # The same bytes at a mirror (a sighting) and a text-only row completed by its body.
+    add(store, "http://mirror.example.net/eee", "an eee pc review", raw=raw, question=QUESTION)
+    late = html("Late", "a body that arrives later")
+    snippet = Page(
+        url="http://b.example.com/late", host="", source="arquivo", digest=sha1_b32(late)
+    )
+    store.add_page(snippet, "a search snippet", question=QUESTION)
+    body = Page(url="http://b.example.com/late", host="", source="wayback", capture_ts="2008-02-02")
+    store.add_page(body, "a body that arrives later", raw=late, question=QUESTION)
+    add(store, "http://live.example.org/", "live", raw=b"<p>live</p>", source="live",
+        question=QUESTION)  # fmt: skip
+
+    data = _day_files_decompressed(cfg.warc_root)
+    assert data.count(b"WARC-Type: response") == 3  # the records were read back...
+    assert b"zanzibarquill" not in data  # ...and not one carries the question
+    assert QUESTION.encode() not in data
+    assert b"X-Pastsearch-Question" not in data
+    # Nor does any page or sighting row: the rows point at asks instead.
+    for table in ("pages", "captures"):
+        assert _count(store, f"SELECT COUNT(*) FROM {table} WHERE question IS NOT NULL") == 0
+    assert {ask["question"] for ask in store.asks.recent()} == {QUESTION}
+    assert _count(store, "SELECT COUNT(*) FROM pages WHERE ask_id IS NOT NULL") == 3
+    assert _count(store, "SELECT COUNT(*) FROM captures WHERE ask_id IS NOT NULL") == 1
+
+
+def test_asks_are_recorded_with_their_time_and_tool(store: Store, clock: FakeClock) -> None:
+    assert store.asks.retention_days == 30
+    first = store.asks.record("  where did   people\nmeet online in 1999?  ", tool="search_past")
+    clock.advance(60)
+    second = store.asks.record("what was a webring?")
+    assert isinstance(first, int) and isinstance(second, int) and second > first
+    assert store.asks.get(first) == {
+        "id": first,
+        "asked_at": "2026-03-01T12:00:00Z",
+        "tool": "search_past",
+        "question": "where did   people meet online in 1999?",  # one line, no newline
+    }
+    assert store.asks.get(second)["tool"] is None  # type: ignore[index]
+    assert [ask["id"] for ask in store.asks.recent()] == [second, first]  # newest first
+    assert [ask["id"] for ask in store.asks.recent(1)] == [second]
+    assert store.asks.recent(0) == [] and store.asks.get(9999) is None
+    assert store.asks.count() == 2 and store.stats()["asks"] == 2
+    for bad in (None, "", "   ", "\n\t", 42, b"bytes"):
+        with pytest.raises(ValueError):
+            store.asks.record(bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.asks.record("fine", tool=7)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.asks.get("1")  # type: ignore[arg-type]
+    assert store.asks.count() == 2
+
+
+def test_retention_zero_keeps_no_question_anywhere(tmp_path: Path, clock: FakeClock) -> None:
+    cfg = Config(archive_root=tmp_path / "archive", asks_retention_days=0)
+    secret = "a question nobody may keep quokkaflute"
+    with Store(cfg, clock=clock) as store:
+        assert store.asks.record(secret, tool="search_past") is None
+        page_id, _ = add(store, "http://example.com/", "text", raw=b"<p>text</p>", question=secret)
+        add(store, "http://mirror.example.com/", "text", raw=b"<p>text</p>", question=secret)
+        store.enqueue("http://q.example.com/", reason="model", score=0.5, depth=0, question=secret)
+        assert store.asks.count() == 0
+        row = store._conn.execute(  # noqa: SLF001
+            "SELECT ask_id, question FROM pages WHERE id = ?", (page_id,)
+        ).fetchone()
+        assert tuple(row) == (None, None)
+        assert _count(store, "SELECT COUNT(*) FROM captures WHERE ask_id IS NOT NULL") == 0
+        assert store.next_queued()[0]["question"] is None
+        with pytest.raises(ValueError):
+            store.asks.record("   ")  # bad input is still bad input
+        assert b"quokkaflute" not in _day_files_decompressed(cfg.warc_root)
+    # Not a byte of it in the database file or its write-ahead log either.
+    for suffix in ("", "-wal"):
+        stored = Path(f"{cfg.db_path}{suffix}")
+        if stored.exists():
+            assert b"quokkaflute" not in stored.read_bytes()
+
+
+def test_asks_purge_forgets_old_questions_and_unlinks_rows(store: Store, clock: FakeClock) -> None:
+    old = store.asks.record("an old question")
+    old_page, _ = add(store, "http://example.com/old", "old", raw=b"<p>old</p>", ask_id=old)
+    add(store, "http://mirror.example.com/old", "old", raw=b"<p>old</p>", ask_id=old)
+    store.enqueue("http://q.example.com/old", reason="model", score=0.5, depth=0,
+                  question="an old question")  # fmt: skip
+    clock.advance(20 * DAY)
+    recent = store.asks.record("a recent question")
+    new_page, _ = add(store, "http://example.com/new", "new", raw=b"<p>new</p>", ask_id=recent)
+    store.enqueue("http://q.example.com/new", reason="model", score=0.4, depth=0,
+                  question="a recent question")  # fmt: skip
+    clock.advance(11 * DAY)  # the old ask is 31 days old now, the recent one 11
+
+    def ask_of(page_id: int) -> int | None:
+        row = store._conn.execute("SELECT ask_id FROM pages WHERE id = ?", (page_id,)).fetchone()  # noqa: SLF001
+        return row[0]
+
+    def queued_questions() -> dict[str, str | None]:
+        return {row["url"]: row["question"] for row in store.next_queued(10)}
+
+    assert store.asks.purge() == 1  # the retention, 30 days, by default
+    assert store.asks.get(old) is None and store.asks.get(recent) is not None
+    assert ask_of(old_page) is None and ask_of(new_page) == recent
+    assert _count(store, "SELECT COUNT(*) FROM captures WHERE ask_id IS NOT NULL") == 0
+    assert queued_questions() == {
+        "http://q.example.com/old": None,  # its text followed the retention
+        "http://q.example.com/new": "a recent question",
+    }
+    assert store.asks.purge() == 0  # nothing else is that old
+    assert store.asks.purge(older_than_days=12) == 0
+    assert store.asks.purge(older_than_days=10.5) == 1
+    assert store.asks.count() == 0 and ask_of(new_page) is None
+    assert queued_questions()["http://q.example.com/new"] is None
+    assert store.asks.purge(older_than_days=0) == 0
+    for bad in (-1, math.nan, math.inf, "30", True):
+        with pytest.raises(ValueError):
+            store.asks.purge(bad)  # type: ignore[arg-type]
+    # Ids are never reused, so a stale ask_id cannot point at a newer question.
+    assert store.asks.record("a new question") > recent  # type: ignore[operator]
+
+
+def test_add_page_links_a_recorded_ask_and_ignores_an_unknown_one(store: Store) -> None:
+    ask = store.asks.record("one question, many pages", tool="search_past")
+    assert ask is not None
+    a, _ = add(store, "http://a.example.com/", "a", ask_id=ask, question="ignored: ask_id wins")
+    b, _ = add(store, "http://b.example.com/", "b", ask_id=ask)
+    c, _ = add(store, "http://c.example.com/", "c", ask_id=ask + 100)  # not on record
+    rows = dict(store._conn.execute("SELECT id, ask_id FROM pages").fetchall())  # noqa: SLF001
+    assert rows == {a: ask, b: ask, c: None}
+    assert store.asks.count() == 1  # the question was recorded once
+    for bad in ("1", 1.0, True):
+        with pytest.raises(ValueError):
+            add(store, "http://d.example.com/", "d", ask_id=bad)
+    assert store.stats()["pages"] == 3
+
+
+def test_the_store_forgets_expired_questions_when_it_opens(cfg: Config, clock: FakeClock) -> None:
+    with Store(cfg, clock=clock) as store:
+        ask = store.asks.record("forget me after thirty days")
+        page_id, _ = add(store, "http://example.com/", "x", ask_id=ask)
+    clock.advance(29 * DAY)
+    with Store(cfg, clock=clock) as store:
+        assert store.asks.count() == 1
+    clock.advance(1 * DAY)  # exactly 30 days: expired
+    with Store(cfg, clock=clock) as store:
+        assert store.asks.count() == 0
+        row = store._conn.execute("SELECT ask_id FROM pages WHERE id = ?", (page_id,)).fetchone()  # noqa: SLF001
+        assert row[0] is None
+        store.asks.record("kept for now")
+    # Switching the retention to 0 forgets every question at the next start.
+    with Store(replace(cfg, asks_retention_days=0), clock=clock) as store:
+        assert store.asks.count() == 0
+
+
+# ------------------------------------------------------------------- purge
+
+
+def test_purge_removes_matching_rows_and_everything_that_points_at_them(
+    store: Store, cfg: Config
+) -> None:
+    raw_bad = html("Excluded", "zebra secrets from an excluded site")
+    bad_id, _ = add(
+        store, "http://excluded.example.com/secret", "zebra secrets from an excluded site",
+        raw=raw_bad, capture_ts="2009-01-01",
+        outlinks=["http://a.example.org/", "http://b.example.org/"],
+        blogroll=["http://friend.example.net/"],
+    )  # fmt: skip
+    # The same bytes at a mirror: a sighting of the excluded page, which goes with it.
+    add(store, "http://mirror.example.org/secret", "zebra secrets", raw=raw_bad,
+        capture_ts="2009-02-02")  # fmt: skip
+    raw_ok = html("Kept", "zebra facts from a kept site")
+    ok_id, _ = add(store, "http://kept.example.com/facts", "zebra facts from a kept site",
+                   raw=raw_ok, capture_ts="2009-03-03", outlinks=["http://c.example.org/"])  # fmt: skip
+    # The kept bytes were also seen on the excluded host: only that sighting goes.
+    add(store, "http://excluded.example.com/copy", "zebra facts", raw=raw_ok,
+        capture_ts="2009-04-04")  # fmt: skip
+    text_id, _ = add(store, "http://excluded.example.com/text", "zebra text, no record")
+    day_file = cfg.warc_root / DAY_FILE
+    before = day_file.read_bytes()
+
+    asked: list[tuple[str, str | None]] = []
+
+    def excluded(url: str, capture_ts: str | None) -> bool:
+        asked.append((url, capture_ts))
+        return host_of(url) == "excluded.example.com"
+
+    counts = store.purge(excluded)
+    assert counts == {"pages": 2, "captures": 2, "links": 3, "warc_records_orphaned": 1}
+    assert ("http://kept.example.com/facts", "2009-03-03T00:00:00Z") in asked  # stored ISO form
+    assert ("http://excluded.example.com/copy", "2009-04-04T00:00:00Z") in asked
+
+    assert day_file.read_bytes() == before  # the bytes stay in the day file, unreferenced
+    for page_id in (bad_id, text_id):
+        assert store.get_page(page_id) is None and store.get_text(page_id) == ""
+        assert store.links_for(page_id) == []
+    for gone in (
+        "http://excluded.example.com/secret",
+        "http://mirror.example.org/secret",
+        "http://excluded.example.com/copy",
+        "http://excluded.example.com/text",
+    ):
+        assert store.find_capture(gone) is None, gone
+    kept = store.find_capture("http://kept.example.com/facts")
+    assert kept is not None and kept.digest == sha1_b32(raw_ok)
+    assert [p.url for p in store.search_fts("zebra")] == ["http://kept.example.com/facts"]
+    assert store.search_fts("secrets") == [] and store.search_fts("text record") == []
+    assert store.locate(sha1_b32(raw_bad)) is None and not store.has_digest(sha1_b32(raw_bad))
+    assert store.has_digest(sha1_b32(raw_ok))
+    assert store.links_for(ok_id) == ["http://c.example.org/"]
+    assert [row["id"] for row in store.unseeded_pages(10)] == [ok_id]
+    stats = store.stats()
+    assert stats["pages"] == 1 and stats["hosts"] == 1
+    with store._tx() as conn:  # noqa: SLF001 - the full-text index agrees with the table
+        conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
+    assert store.purge(excluded) == dict.fromkeys(counts, 0)  # nothing left to purge
+
+
+def test_purge_by_capture_time_removes_only_the_matching_sighting(store: Store) -> None:
+    raw = html("Home", "Welcome to my homepage.")
+    page_id, _ = add(store, "http://example.com/", "Welcome to my homepage.", raw=raw,
+                     capture_ts="2012-01-01T00:00:00Z")  # fmt: skip
+    add(store, "http://example.com/", "Welcome to my homepage.", raw=raw,
+        capture_ts="2005-01-01T00:00:00Z")  # fmt: skip
+    in_2005 = store.search_fts("homepage", date_from="2005", date_to="2005")
+    assert [hit.capture_ts for hit in in_2005] == ["2005-01-01T00:00:00Z"]
+
+    counts = store.purge(lambda url, capture_ts: capture_ts is not None and capture_ts < "2006")
+    assert counts == {"pages": 0, "captures": 1, "links": 0, "warc_records_orphaned": 0}
+    assert store.search_fts("homepage", date_from="2005", date_to="2005") == []
+    found = store.find_capture("http://example.com/", "2005")
+    assert found is not None and found.capture_ts == "2012-01-01T00:00:00Z"
+    assert store.get_page(page_id) is not None
+
+
+def test_a_failing_match_purges_nothing(store: Store) -> None:
+    add(store, "http://a.example.com/", "alpha", raw=b"<p>alpha</p>")
+    add(store, "http://b.example.com/", "beta", raw=b"<p>beta</p>")
+    calls: list[str] = []
+
+    def flaky(url: str, capture_ts: str | None) -> bool:
+        calls.append(url)
+        if len(calls) == 2:
+            raise RuntimeError("the ledger went away")
+        return True
+
+    with pytest.raises(RuntimeError):
+        store.purge(flaky)
+    assert store.stats()["pages"] == 2
+    assert {p.url for p in store.search_fts("alpha beta")} == {
+        "http://a.example.com/",
+        "http://b.example.com/",
+    }
+    with pytest.raises(ValueError):
+        store.purge("not a callable")  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------- schema 3 migration
+
+# The schema of a version-2 store, exactly as M0 wrote it (pastsearch/store.py at
+# commit 0d9aea5). The migration test builds a file with it, then opens it.
+V2_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pages (
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL,
+    url_key TEXT NOT NULL,
+    host TEXT NOT NULL,
+    title TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    capture_ts TEXT,
+    dateline TEXT,
+    date_basis TEXT NOT NULL DEFAULT 'unknown',
+    digest TEXT UNIQUE,
+    source TEXT NOT NULL,
+    warc_path TEXT,
+    warc_offset INTEGER,
+    question TEXT,
+    added_at TEXT NOT NULL,
+    depth INTEGER DEFAULT 0,
+    seeded INTEGER DEFAULT 0,
+    useful REAL,
+    origin_replay_url TEXT
+);
+CREATE INDEX IF NOT EXISTS pages_url_key ON pages(url_key);
+CREATE INDEX IF NOT EXISTS pages_host_added ON pages(host, added_at);
+CREATE INDEX IF NOT EXISTS pages_unseeded ON pages(seeded, id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+    title, text,
+    content='pages', content_rowid='id',
+    tokenize='porter unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS pages_fts_ai AFTER INSERT ON pages BEGIN
+    INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS pages_fts_ad AFTER DELETE ON pages BEGIN
+    INSERT INTO pages_fts(pages_fts, rowid, title, text)
+        VALUES ('delete', old.id, old.title, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS pages_fts_au AFTER UPDATE OF title, text ON pages BEGIN
+    INSERT INTO pages_fts(pages_fts, rowid, title, text)
+        VALUES ('delete', old.id, old.title, old.text);
+    INSERT INTO pages_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS links (
+    page_id INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS links_unique ON links(page_id, kind, url);
+
+CREATE TABLE IF NOT EXISTS cdx_cache (
+    query_key TEXT PRIMARY KEY,
+    fetched_at REAL NOT NULL,
+    json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS queue (
+    url TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    reason TEXT,
+    score REAL NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued',
+    when_ts TEXT,
+    question TEXT,
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS queue_next ON queue(state, score DESC, added_at);
+
+CREATE TABLE IF NOT EXISTS budget (
+    day TEXT PRIMARY KEY,
+    cdx_rows INTEGER NOT NULL DEFAULT 0,
+    fetches INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+-- Other sightings of a stored payload: the same bytes at another URL or capture
+-- time. The page row keeps the body (and its one WARC record); these rows keep
+-- the evidence that the bytes also existed there and then.
+CREATE TABLE IF NOT EXISTS captures (
+    page_id INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    url_key TEXT NOT NULL,
+    capture_ts TEXT,
+    source TEXT NOT NULL,
+    origin_replay_url TEXT,
+    question TEXT,
+    added_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS captures_unique
+    ON captures(page_id, url_key, coalesce(capture_ts, ''));
+CREATE INDEX IF NOT EXISTS captures_url_key ON captures(url_key);
+
+-- Fetch attempts per host and UTC day, whatever came of them (per_host_daily_cap).
+CREATE TABLE IF NOT EXISTS host_fetches (
+    day TEXT NOT NULL,
+    host TEXT NOT NULL,
+    fetches INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, host)
+);
+"""
+
+
+def _iso_days_ago(days: float) -> str:
+    return to_iso(datetime.fromtimestamp(T0 - days * DAY, UTC)) or ""
+
+
+def _write_v2_store(cfg: Config) -> None:
+    """A version-2 store file, written with the old schema, whose rows carry question text."""
+    cfg.data_root.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(cfg.db_path))
+    conn.executescript(V2_SCHEMA)
+    conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '2')")
+    pages = [
+        (1, "http://blog.example.com/netbooks", "Netbooks", "netbook keyboards were tiny",
+         "2008-06-01T00:00:00Z", "2008-05-30", "dateline", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+         "what did people think of netbooks?", _iso_days_ago(1)),
+        (2, "http://old.example.com/", "Webrings", "an old page about webrings",
+         "2001-01-01T00:00:00Z", None, "capture", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+         "a question asked long ago", _iso_days_ago(40)),
+        (3, "http://plain.example.com/", None, "no question here", None, None, "unknown", None,
+         None, _iso_days_ago(1)),
+        (4, "http://blank.example.com/", None, "a blank question", None, None, "unknown", None,
+         "  ", _iso_days_ago(1)),
+    ]  # fmt: skip
+    for row in pages:
+        page_id, url, title, text, capture, dateline, basis, digest, question, added = row
+        conn.execute(
+            "INSERT INTO pages(id, url, url_key, host, title, text, capture_ts, dateline, "
+            "date_basis, digest, source, question, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wayback', ?, ?)",
+            (page_id, url, url_key(url), host_of(url), title, text, capture, dateline, basis,
+             digest, question, added),
+        )  # fmt: skip
+    mirror = "http://mirror.example.org/netbooks"
+    conn.execute(
+        "INSERT INTO captures(page_id, url, url_key, capture_ts, source, question, added_at) "
+        "VALUES (1, ?, ?, '2008-07-01T00:00:00Z', 'arquivo', ?, ?)",
+        (mirror, url_key(mirror), "a sighting question", _iso_days_ago(2)),
+    )
+    conn.execute("INSERT INTO links VALUES (1, 'http://friend.example.net/', 'blogroll')")
+    conn.execute("INSERT INTO budget VALUES ('2026-03-01', 5, 2)")
+    for url, age, question in (
+        ("http://q.example.com/old", 40, "a queued old question"),
+        ("http://q.example.com/new", 1, "a queued new question"),
+    ):
+        conn.execute(
+            "INSERT INTO queue(url, host, reason, score, depth, added_at, state, question) "
+            "VALUES (?, 'q.example.com', 'model', 0.5, 0, ?, 'queued', ?)",
+            (url, _iso_days_ago(age), question),
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_a_version_2_store_is_migrated_in_place(cfg: Config, clock: FakeClock) -> None:
+    _write_v2_store(cfg)
+    with Store(cfg, clock=clock) as store:
+        conn = store._conn  # noqa: SLF001
+        assert store.meta_get("schema_version") == SCHEMA_VERSION == 3
+        pages_columns = [row[1] for row in conn.execute("PRAGMA table_info(pages)")]
+        assert pages_columns[-1] == "ask_id" and "question" in pages_columns
+        assert "ask_id" in [row[1] for row in conn.execute("PRAGMA table_info(captures)")]
+        assert "wayback_requests" in [row[1] for row in conn.execute("PRAGMA table_info(budget)")]
+
+        # The question text left the rows. The old one was forgotten at once (40
+        # days > the 30-day retention); the blank one never became an ask.
+        for table in ("pages", "captures"):
+            assert _count(store, f"SELECT COUNT(*) FROM {table} WHERE question IS NOT NULL") == 0
+        asks = {ask["question"]: ask for ask in store.asks.recent()}
+        assert set(asks) == {"what did people think of netbooks?", "a sighting question"}
+        assert asks["what did people think of netbooks?"]["asked_at"] == _iso_days_ago(1)
+        links = dict(conn.execute("SELECT id, ask_id FROM pages").fetchall())
+        assert links == {1: asks["what did people think of netbooks?"]["id"], 2: None, 3: None,
+                         4: None}  # fmt: skip
+        (sighting_ask,) = conn.execute("SELECT ask_id FROM captures").fetchone()
+        assert sighting_ask == asks["a sighting question"]["id"]
+        queued = {row["url"]: row["question"] for row in store.next_queued(10)}
+        assert queued == {
+            "http://q.example.com/old": None,
+            "http://q.example.com/new": "a queued new question",
+        }
+
+        # Everything else reads as before.
+        hits = store.search_fts("netbook", date_from="2008", date_to="2008")
+        assert [hit.url for hit in hits] == ["http://blog.example.com/netbooks"]
+        mirror = store.find_capture("http://mirror.example.org/netbooks")
+        assert mirror is not None and mirror.source == "arquivo"
+        assert store.links_for(1) == ["http://friend.example.net/"]
+        assert store.budget_remaining() == {
+            "cdx_rows": cfg.daily_cdx_rows - 5,
+            "fetches": cfg.daily_fetches - 2,
+            "wayback_requests": cfg.daily_wayback_requests,
+        }
+        store.budget_spend(wayback_requests=1)
+        assert store.budget_remaining()["wayback_requests"] == cfg.daily_wayback_requests - 1
+        conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
+
+        # And it is written as a version-3 store from now on.
+        new_id, created = add(store, "http://new.example.com/", "a new netbook page",
+                              raw=b"<p>new</p>", question="asked after the upgrade")  # fmt: skip
+        assert created
+        where = store.locate(sha1_b32(b"<p>new</p>"))
+        assert where is not None
+        record = store.read_warc_record(where["warc_path"], where["warc_offset"])
+        assert "X-Pastsearch-Question" not in record["warc_headers"]
+        asks_before = store.asks.count()
+
+    with Store(cfg, clock=clock) as again:  # opening twice changes nothing more
+        assert again.meta_get("schema_version") == 3
+        assert again.asks.count() == asks_before == 3
+        assert again.get_page(new_id) is not None
+
+
+def test_a_version_2_store_opened_with_retention_zero_keeps_no_question(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    cfg = Config(archive_root=tmp_path / "archive", asks_retention_days=0)
+    _write_v2_store(cfg)
+    with Store(cfg, clock=clock) as store:
+        assert store.asks.count() == 0
+        assert _count(store, "SELECT COUNT(*) FROM pages WHERE ask_id IS NOT NULL") == 0
+        assert _count(store, "SELECT COUNT(*) FROM captures WHERE ask_id IS NOT NULL") == 0
+        for table in ("pages", "captures", "queue"):
+            assert _count(store, f"SELECT COUNT(*) FROM {table} WHERE question IS NOT NULL") == 0
+        assert store.search_fts("webrings")  # the pages themselves stay
+
+
+def test_a_failed_migration_leaves_the_version_2_file_as_it_was(
+    cfg: Config, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_v2_store(cfg)
+
+    def boom(conn: sqlite3.Connection) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(Store, "_move_questions", staticmethod(boom))
+    with pytest.raises(RuntimeError, match="disk full"):
+        Store(cfg, clock=clock)
+    conn = sqlite3.connect(str(cfg.db_path))
+    try:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
+            "2",
+        )
+        assert "ask_id" not in [row[1] for row in conn.execute("PRAGMA table_info(pages)")]
+        assert conn.execute("SELECT COUNT(*) FROM pages WHERE question IS NOT NULL").fetchone() == (
+            3,
+        )
+    finally:
+        conn.close()
+    monkeypatch.undo()
+    with Store(cfg, clock=clock) as store:  # the next start migrates it properly
+        assert store.meta_get("schema_version") == 3 and store.asks.count() == 2
+
+
+def test_a_store_from_a_newer_pastsearch_is_refused(cfg: Config, clock: FakeClock) -> None:
+    with Store(cfg, clock=clock) as store:
+        store.meta_set("schema_version", SCHEMA_VERSION + 1)
+    with pytest.raises(RuntimeError, match="newer"):
+        Store(cfg, clock=clock)
+    # The refused file is untouched (the version was not written back down).
+    conn = sqlite3.connect(str(cfg.db_path))
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        assert row == (str(SCHEMA_VERSION + 1),)
+    finally:
+        conn.close()

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib
 import importlib.util
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -70,6 +72,68 @@ def test_pyproject_targets_python_312_and_reads_the_package_version() -> None:
     assert project["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "pastsearch.__version__"}
     assert project["project"]["scripts"]["pastsearch"] == "pastsearch.cli:main"
     assert pastsearch.__version__
+
+
+def _built_package_files() -> list[Path]:
+    """The files a built wheel holds, by pyproject's own rules.
+
+    Every ``.py`` file of each package that ``packages.find`` includes, plus the
+    files its ``package-data`` globs name. This mirrors setuptools offline,
+    because the dev venv has no build backend installed.
+    """
+    setuptools = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"][
+        "setuptools"
+    ]
+    include = setuptools["packages"]["find"]["include"]
+    package_data = setuptools.get("package-data", {})
+    files: list[Path] = []
+    for init in sorted((ROOT / "pastsearch").rglob("__init__.py")):
+        folder = init.parent
+        name = ".".join(folder.relative_to(ROOT).parts)
+        if not any(fnmatch.fnmatchcase(name, pattern) for pattern in include):
+            continue
+        files.extend(sorted(folder.glob("*.py")))
+        for pattern in [*package_data.get(name, []), *package_data.get("*", [])]:
+            files.extend(sorted(folder.glob(pattern)))
+    return files
+
+
+def test_every_data_file_in_the_package_is_declared_package_data() -> None:
+    built = set(_built_package_files())
+    shipped = {
+        path
+        for path in (ROOT / "pastsearch").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+    assert ROOT / "pastsearch" / "data" / "sources.json" in shipped
+    assert shipped - built == set()
+
+
+def test_the_packaged_manifest_loads_from_an_installed_copy(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    for path in _built_package_files():
+        target = site / path.relative_to(ROOT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from importlib import resources\n"
+        "import pastsearch.licences as licences\n"
+        "assert licences.__file__.startswith(sys.argv[1]), licences.__file__\n"
+        "data = resources.files('pastsearch.data').joinpath('sources.json')\n"
+        "assert str(data).startswith(sys.argv[1]), str(data)\n"
+        "print(sorted(licences.load_sources()))\n"
+    )
+    # -I: no current folder, PYTHONPATH or user site, so only the copy can be imported.
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(site)],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    from pastsearch.licences import load_sources
+
+    assert done.stdout.strip() == str(sorted(load_sources()))
 
 
 # Top-level import name -> distribution name, where they differ.

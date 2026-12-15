@@ -1,4 +1,4 @@
-"""The application container: one configuration, one store and one ``Net`` per process.
+"""The application container: one configuration, store, exclusion ledger, manifest and ``Net``.
 
 Everything that serves an answer (the CLI, the MCP server, the frontier worker)
 builds one ``App`` and passes it around. Keeping a single ``Net`` matters: the
@@ -9,11 +9,29 @@ they share the ``Net`` (brief section 5). Across processes the ``Net`` takes an
 second process that tries to reach the Archive at the same time gets
 ``ArchiveBusy`` and nothing is sent, so two processes never double the pace.
 
+Two shared contracts of DESIGN section 2 are built here too, so every lane and
+route sees the same ones:
+
+``exclusions``
+    The ``ExclusionLedger`` at ``cfg.ledger_path`` (invariant 4). Its feed key
+    comes from ``PASTSEARCH_LEDGER_KEY`` when that is set, and from nowhere
+    else. The file is created on first use.
+``sources``
+    The licence manifest (invariant 5), read and validated once from
+    ``cfg.sources_path`` (None: the one packaged with pastsearch) and frozen,
+    so no lane can change it for the others.
+
 Lanes added in later milestones (the Wayback client, Common Crawl, Arquivo.pt,
 the Delicious map, search, fetch, the frontier) become lazy attributes of this
 class, written as ``functools.cached_property``, so a command that needs only
 the store never builds the rest. A lane that holds a resource of its own (a
 DuckDB connection, a thread pool) registers its clean-up with ``on_close``.
+
+The token store (``keys.KeyStore``) is not built here: it belongs to the HTTP
+server, which alone sees callers.
+
+This module must never leave a resource open: whatever it opened is closed when
+building fails part-way and when the app closes.
 """
 
 from __future__ import annotations
@@ -21,11 +39,15 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+from typing import Any
 
 import httpx
 
 from pastsearch.config import Config, load_config
+from pastsearch.ledger import ExclusionLedger, hmac_key_from_env
+from pastsearch.licences import load_sources
 from pastsearch.net import ArchiveLock, Net
 from pastsearch.store import Store
 
@@ -37,15 +59,26 @@ log = logging.getLogger("pastsearch")
 ARCHIVE_LOCK_NAME = "archive.lock"
 
 
+def _frozen_sources(sources: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Mapping[str, Any]]:
+    """A read-only view of a loaded manifest: neither the table nor an entry can be changed."""
+    return MappingProxyType({sid: MappingProxyType(dict(entry)) for sid, entry in sources.items()})
+
+
 class App:
-    """``cfg``, ``store`` and ``net``, built once and closed together.
+    """``cfg``, ``store``, ``exclusions``, ``sources`` and ``net``, built once and closed together.
 
     ``cfg`` None means ``load_config()``: the YAML file named by
     ``PASTSEARCH_CONFIG`` and the ``PASTSEARCH_*`` variables over the defaults.
     ``transport`` is handed to the ``Net`` (tests pass an ``httpx.MockTransport``).
     ``clock`` and ``sleep`` are the ``Net``'s monotonic clock and sleep, and
-    ``wall_clock`` the ``Store``'s Unix-seconds clock; tests pass fakes so that
-    nothing really sleeps.
+    ``wall_clock`` the Unix-seconds clock of the ``Store`` and the ledger;
+    tests pass fakes so that nothing really sleeps.
+
+    The manifest is read before anything is opened: a missing file raises
+    ``FileNotFoundError`` and a malformed one ``ValueError``. A ledger key in
+    ``PASTSEARCH_LEDGER_KEY`` shorter than ``ledger.MIN_KEY_BYTES`` raises
+    ``ValueError`` (without echoing it). Whatever was opened before a failure
+    is closed again before the error propagates.
     """
 
     def __init__(
@@ -61,8 +94,18 @@ class App:
         self._lock = threading.Lock()
         self._closers: list[Callable[[], object]] = []
         self._closed = False
-        self.store = Store(self.cfg, clock=wall_clock)
+        # The licence manifest is plain data: read it first, so a bad one opens nothing.
+        self.sources: Mapping[str, Mapping[str, Any]] = _frozen_sources(
+            load_sources(self.cfg.sources_path)
+        )
+        opened: list[Callable[[], object]] = []
         try:
+            self.store = Store(self.cfg, clock=wall_clock)
+            opened.append(self.store.close)
+            self.exclusions = ExclusionLedger(
+                self.cfg.ledger_path, hmac_key=hmac_key_from_env(), clock=wall_clock
+            )
+            opened.append(self.exclusions.close)
             # One process at a time sends to the Archive (brief §5); see ArchiveLock.
             self.net = Net(
                 self.cfg,
@@ -72,7 +115,11 @@ class App:
                 archive_lock=ArchiveLock(self.cfg.data_root / ARCHIVE_LOCK_NAME),
             )
         except BaseException:
-            self.store.close()
+            for close in reversed(opened):
+                try:
+                    close()
+                except Exception as exc:  # the first error is the one worth raising
+                    log.debug("pastsearch: error while closing after a failed start: %r", exc)
             raise
         if self.cfg.contact_is_placeholder:
             log.warning(
@@ -85,6 +132,7 @@ class App:
 
     @property
     def closed(self) -> bool:
+        """True once ``close`` has run."""
         with self._lock:
             return self._closed
 
@@ -100,7 +148,7 @@ class App:
             self._closers.append(fn)
 
     def close(self) -> None:
-        """Close the lanes (newest first), then the ``Net``, then the store. Safe to call twice.
+        """Close the lanes (newest first), then the ``Net``, the ledger and the store. Safe twice.
 
         Every clean-up runs even when an earlier one fails; the first error is
         raised once all of them have run.
@@ -109,7 +157,12 @@ class App:
             if self._closed:
                 return
             self._closed = True
-            steps = [*reversed(self._closers), self.net.close, self.store.close]
+            steps = [
+                *reversed(self._closers),
+                self.net.close,
+                self.exclusions.close,
+                self.store.close,
+            ]
             self._closers.clear()
         first_error: BaseException | None = None
         for step in steps:

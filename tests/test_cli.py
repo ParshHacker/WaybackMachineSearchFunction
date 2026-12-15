@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from pastsearch import __version__
 from pastsearch.cli import main
+from pastsearch.config import DEFAULT_PLANS, PACKAGED_SOURCES_PATH
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -42,6 +44,27 @@ def test_config_prints_the_effective_configuration(
     assert data["user_agent"] == f"pastsearch/{__version__} (+contact-not-set@example.invalid)"
     assert "pinterest.*" in data["deny_hosts"]
     assert not root.exists()  # printing the configuration creates nothing
+
+
+def test_config_prints_paths_in_lists_and_the_new_derived_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first, second = tmp_path / "bulk one", tmp_path / "bulk-two"
+    monkeypatch.setenv("PASTSEARCH_ARCHIVE_ROOT", str(tmp_path / "offline"))
+    monkeypatch.setenv("PASTSEARCH_EXTERNAL_WARC_ROOTS", os.pathsep.join(map(str, (first, second))))
+    monkeypatch.setenv("PASTSEARCH_TOKEN", "t" * 40)
+    monkeypatch.setenv("PASTSEARCH_LEDGER_KEY", "k" * 40)
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert data["external_warc_roots"] == [first.as_posix(), second.as_posix()]
+    assert data["ledger_path"] == (tmp_path / "offline" / "pastsearch" / "ledger.db").as_posix()
+    assert data["keys_db_path"] == (tmp_path / "offline" / "pastsearch" / "keys.db").as_posix()
+    assert data["sources_path"] is None
+    assert data["sources_file"] == PACKAGED_SOURCES_PATH.as_posix()
+    assert data["bind_is_loopback"] is True and data["mode"] == "shared"
+    assert data["plans"]["anonymous"] == dict(DEFAULT_PLANS["anonymous"])
+    assert "t" * 40 not in out and "k" * 40 not in out  # secrets never reach the output
 
 
 def test_a_bad_configuration_is_reported_not_raised(

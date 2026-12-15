@@ -6,8 +6,12 @@ touches the network or really sleeps.
 
 from __future__ import annotations
 
+import gzip
+import json
 import logging
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,9 +19,12 @@ import httpx
 import pytest
 
 import pastsearch.app as app_module
+from pastsearch import licences
 from pastsearch.app import App
 from pastsearch.config import Config
 from pastsearch.extract import decode_html, extract
+from pastsearch.ledger import ExclusionLedger, hmac_prefix
+from pastsearch.licences import load_sources
 from pastsearch.models import Page
 from pastsearch.net import ArchiveBusy, CapExceeded, Net, NetError, Offline, answer_budget
 from pastsearch.store import Store
@@ -129,6 +136,182 @@ def test_the_store_is_closed_when_the_net_cannot_be_built(
         built[0].get_page(1)
 
 
+# ------------------------------------------- the exclusion ledger and the manifest
+
+LEDGER_KEY = "an-operator-ledger-key-of-40-characters!"
+
+
+def test_app_holds_the_exclusion_ledger_and_the_licence_manifest(
+    cfg: Config, clock: FakeClock
+) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        led = app.exclusions
+        assert isinstance(led, ExclusionLedger) and led.path == cfg.ledger_path
+        assert not cfg.ledger_path.exists()  # created on first use, not by building the App
+        assert not led.has_key  # PASTSEARCH_LEDGER_KEY is unset in tests
+        assert app.sources == load_sources()  # sources_path None: the packaged manifest
+        assert licences.lane_allowed("delicious", "shared", app.sources) == (False, "licence")
+        assert licences.lane_allowed("wayback", "shared", app.sources) == (True, "")
+
+        # The ledger and the store work together through the App, stamped by its wall clock.
+        page_id, _ = app.store.add_page(
+            Page(url="http://example.com/withdrawn/a", host="", capture_ts="2006-05-01"),
+            "zebra withdrawn",
+        )
+        led.add("http://example.com/withdrawn/", reason="owner_request", origin="operator:test")
+        assert cfg.ledger_path.is_file()
+        assert led.entries()[0].added_at == "2026-03-01T12:00:00Z"  # helpers.T0
+        assert led.purge(app.store)["pages"] == 1
+        assert app.store.get_page(page_id) is None
+    with pytest.raises(RuntimeError, match="closed"):
+        app.exclusions.is_excluded("http://example.com/")
+
+
+def test_the_manifest_is_read_only(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        with pytest.raises(TypeError):
+            app.sources["wayback"] = {}  # type: ignore[index]
+        with pytest.raises(TypeError):
+            app.sources["delicious"]["serve_shared"] = True  # type: ignore[index]
+        assert licences.serve_shared_allowed("delicious", app.sources) is False
+
+
+def test_the_ledger_key_comes_only_from_the_environment(
+    cfg: Config, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PASTSEARCH_LEDGER_KEY", LEDGER_KEY)
+    app, _ = make_app(cfg, clock)
+    with app:
+        assert app.exclusions.has_key
+        app.exclusions.add("com,example)/private/")
+        feed = tmp_path / "feed.jsonl"
+        assert app.exclusions.export_hmac(feed) == 1
+        line = json.loads(feed.read_text(encoding="utf-8"))
+        assert line["prefix_hmac"] == hmac_prefix(LEDGER_KEY, "com,example)/private/")
+        for text in (repr(app.exclusions), repr(vars(app.exclusions)), feed.read_text("utf-8")):
+            assert LEDGER_KEY not in text
+    assert LEDGER_KEY.encode("utf-8") not in cfg.ledger_path.read_bytes()
+
+
+def test_a_short_ledger_key_stops_the_start_and_closes_the_store(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[Store] = []
+
+    class RecordingStore(Store):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            built.append(self)
+
+    def no_net(*args: object, **kwargs: object) -> Net:
+        raise AssertionError("the Net must not be built after a bad ledger key")
+
+    short = "too-short-key"
+    monkeypatch.setenv("PASTSEARCH_LEDGER_KEY", short)
+    monkeypatch.setattr(app_module, "Store", RecordingStore)
+    monkeypatch.setattr(app_module, "Net", no_net)
+    with pytest.raises(ValueError, match="too short") as refused:
+        App(cfg)
+    assert short not in str(refused.value)
+    assert len(built) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        built[0].get_page(1)
+
+
+def test_the_manifest_comes_from_cfg_sources_path(
+    cfg: Config, clock: FakeClock, tmp_path: Path
+) -> None:
+    manifest = {
+        "schema_version": 1,
+        "about": "A manifest the operator wrote.",
+        "sources": {
+            "wayback": {
+                "name": "Wayback Machine",
+                "licence": "custom",
+                "licence_url": None,
+                "redistributable": "no",
+                "commercial_ok": "unknown",
+                "serve_shared": False,
+                "terms_checked_on": None,
+                "notes": "",
+            }
+        },
+    }
+    path = tmp_path / "my-sources.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    app, _ = make_app(replace(cfg, sources_path=path), clock)
+    with app:
+        assert list(app.sources) == ["wayback"]
+        assert licences.lane_allowed("wayback", "shared", app.sources) == (False, "licence")
+
+
+def test_a_bad_manifest_stops_the_start_before_anything_is_opened(
+    cfg: Config, clock: FakeClock, tmp_path: Path
+) -> None:
+    broken = tmp_path / "broken.json"
+    broken.write_text('{"schema_version": 1, "sources": {"wayback": {"name": "x"}}}', "utf-8")
+    with pytest.raises(ValueError, match="missing field"):
+        make_app(replace(cfg, sources_path=broken), clock)
+    with pytest.raises(FileNotFoundError):
+        make_app(replace(cfg, sources_path=tmp_path / "absent.json"), clock)
+    assert not cfg.db_path.exists() and not cfg.data_root.exists()
+
+
+def test_close_closes_the_net_then_the_ledger_then_the_store(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(cfg, clock)
+    order: list[str] = []
+    for name, part in (("net", app.net), ("ledger", app.exclusions), ("store", app.store)):
+        real_close = part.close
+
+        def close(name: str = name, real_close: Callable[[], None] = real_close) -> None:
+            order.append(name)
+            real_close()
+
+        part.close = close  # type: ignore[method-assign]
+    app.on_close(lambda: order.append("lane"))
+    app.close()
+    assert order == ["lane", "net", "ledger", "store"]
+
+
+def test_a_failing_ledger_close_still_closes_the_store(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(cfg, clock)
+    real_close = app.exclusions.close
+
+    def broken() -> None:
+        real_close()
+        raise OSError("ledger disk went away")
+
+    app.exclusions.close = broken  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="ledger disk went away"):
+        app.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        app.store.get_page(1)
+
+
+def test_the_ledger_and_the_store_are_closed_when_the_net_cannot_be_built(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledgers: list[ExclusionLedger] = []
+
+    class RecordingLedger(ExclusionLedger):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            ledgers.append(self)
+
+    def no_net(*args: object, **kwargs: object) -> Net:
+        raise RuntimeError("no net today")
+
+    monkeypatch.setattr(app_module, "ExclusionLedger", RecordingLedger)
+    monkeypatch.setattr(app_module, "Net", no_net)
+    with pytest.raises(RuntimeError, match="no net today"):
+        App(cfg)
+    assert len(ledgers) == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        ledgers[0].version()
+
+
 def test_a_placeholder_contact_is_warned_about(
     cfg: Config, clock: FakeClock, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -216,7 +399,19 @@ def test_a_wayback_capture_flows_through_net_extract_and_store(
         assert record["body"] == raw
         assert record["warc_headers"]["WARC-Target-URI"] == BLOG_URL
         assert record["warc_headers"]["WARC-Date"] == "2010-03-15T12:00:00Z"
-        assert record["warc_headers"]["X-Pastsearch-Question"] == question
+        # Patron privacy (DESIGN invariant 9): the question never reaches a WARC file.
+        assert "X-Pastsearch-Question" not in record["warc_headers"]
+        assert question.encode("utf-8") not in gzip.decompress(
+            (cfg.warc_root / where["warc_path"]).read_bytes()
+        )
+        # It is kept in asks, for the retention only, and the page row points at it.
+        asks = app.store.asks.recent()
+        assert [ask["question"] for ask in asks] == [question]
+        with closing(sqlite3.connect(cfg.db_path)) as conn:
+            row = conn.execute(
+                "SELECT ask_id, question FROM pages WHERE id = ?", (page_id,)
+            ).fetchone()
+        assert row == (asks[0]["id"], None)
         stored_headers = {name.lower() for name, _ in record["http_headers"]}
         assert "content-type" in stored_headers and "x-archive-src" in stored_headers
         assert "content-length" not in stored_headers
