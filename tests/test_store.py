@@ -1,5 +1,6 @@
 """Tests for pastsearch.store: SQLite + FTS5, the WARC day files, caches, queue, budgets,
-asks (questions kept out of WARC files), purge, and the schema 2 to 3 migration.
+asks (questions kept out of WARC files), purge, the schema migrations (2 to 4, 3 to 4),
+and the schema-4 additions: declared inputs, the answers log and the read helpers.
 
 External WARC and ARC files indexed in place are tested in test_store_external.py.
 """
@@ -10,8 +11,10 @@ import gzip
 import importlib.util
 import math
 import os
+import re
 import sqlite3
 import threading
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +25,14 @@ from warcio.archiveiterator import ArchiveIterator
 
 from pastsearch.config import Config
 from pastsearch.models import Page
-from pastsearch.store import ARCHIVE_SOURCES, QUEUE_STATES, SCHEMA_VERSION, Store, fts_query
+from pastsearch.store import (
+    ANSWER_RETENTION_S,
+    ARCHIVE_SOURCES,
+    QUEUE_STATES,
+    SCHEMA_VERSION,
+    Store,
+    fts_query,
+)
 from pastsearch.util import host_of, sha1_b32, to_iso, url_key
 from tests.helpers import DAY, T0, FakeClock
 
@@ -88,12 +98,12 @@ def test_schema_creation_is_idempotent(cfg: Config, clock: FakeClock) -> None:
         }
         tables = (
             "pages", "pages_fts", "links", "cdx_cache", "queue", "budget", "meta", "captures",
-            "host_fetches", "asks", "warc_roots",
+            "host_fetches", "asks", "warc_roots", "inputs", "answers",
         )  # fmt: skip
         for table in tables:
             assert table in names
         assert {"pages_fts_ai", "pages_fts_ad", "pages_fts_au"} <= names
-        assert second.meta_get("schema_version") == 3
+        assert second.meta_get("schema_version") == SCHEMA_VERSION == 4
         mode = second._conn.execute("PRAGMA journal_mode").fetchone()[0]  # noqa: SLF001
         assert mode.lower() == "wal"
     finally:
@@ -108,13 +118,17 @@ def test_store_creates_its_folders(cfg: Config, clock: FakeClock) -> None:
         assert cfg.db_path.is_file()
 
 
+# The columns of the pages table, in order (schema 4 adds input_id at the end).
+PAGES_COLUMNS = [
+    "id", "url", "url_key", "host", "title", "text", "capture_ts", "dateline", "date_basis",
+    "digest", "source", "warc_path", "warc_offset", "question", "added_at", "depth", "seeded",
+    "useful", "origin_replay_url", "ask_id", "input_id",
+]  # fmt: skip
+
+
 def test_pages_table_has_the_contract_columns(store: Store) -> None:
     columns = [row[1] for row in store._conn.execute("PRAGMA table_info(pages)")]  # noqa: SLF001
-    assert columns == [
-        "id", "url", "url_key", "host", "title", "text", "capture_ts", "dateline", "date_basis",
-        "digest", "source", "warc_path", "warc_offset", "question", "added_at", "depth", "seeded",
-        "useful", "origin_replay_url", "ask_id",
-    ]  # fmt: skip
+    assert columns == PAGES_COLUMNS
 
 
 # ------------------------------------------------------------ WARC round trip
@@ -1659,9 +1673,12 @@ def test_a_version_2_store_is_migrated_in_place(cfg: Config, clock: FakeClock) -
     _write_v2_store(cfg)
     with Store(cfg, clock=clock) as store:
         conn = store._conn  # noqa: SLF001
-        assert store.meta_get("schema_version") == SCHEMA_VERSION == 3
+        assert store.meta_get("schema_version") == SCHEMA_VERSION == 4
         pages_columns = [row[1] for row in conn.execute("PRAGMA table_info(pages)")]
-        assert pages_columns[-1] == "ask_id" and "question" in pages_columns
+        assert pages_columns[-2:] == ["ask_id", "input_id"] and "question" in pages_columns
+        assert pages_columns == PAGES_COLUMNS  # the same columns, in the order of a new file
+        assert _count(store, "SELECT COUNT(*) FROM pages WHERE input_id IS NOT NULL") == 0
+        assert store.inputs.list() == [] and store.answers.urls("a" + "a" * 26) == []
         assert "ask_id" in [row[1] for row in conn.execute("PRAGMA table_info(captures)")]
         assert "wayback_requests" in [row[1] for row in conn.execute("PRAGMA table_info(budget)")]
 
@@ -1698,7 +1715,7 @@ def test_a_version_2_store_is_migrated_in_place(cfg: Config, clock: FakeClock) -
         assert store.budget_remaining()["wayback_requests"] == cfg.daily_wayback_requests - 1
         conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
 
-        # And it is written as a version-3 store from now on.
+        # And it is written as a version-4 store from now on.
         new_id, created = add(store, "http://new.example.com/", "a new netbook page",
                               raw=b"<p>new</p>", question="asked after the upgrade")  # fmt: skip
         assert created
@@ -1707,11 +1724,13 @@ def test_a_version_2_store_is_migrated_in_place(cfg: Config, clock: FakeClock) -
         record = store.read_warc_record(where["warc_path"], where["warc_offset"])
         assert "X-Pastsearch-Question" not in record["warc_headers"]
         asks_before = store.asks.count()
+        store.inputs.register("dump-1", kind="delicious", source_id="delicious", licence="unknown")
 
     with Store(cfg, clock=clock) as again:  # opening twice changes nothing more
-        assert again.meta_get("schema_version") == 3
+        assert again.meta_get("schema_version") == 4
         assert again.asks.count() == asks_before == 3
         assert again.get_page(new_id) is not None
+        assert [row["id"] for row in again.inputs.list()] == ["dump-1"]
 
 
 def test_a_version_2_store_opened_with_retention_zero_keeps_no_question(
@@ -1744,7 +1763,10 @@ def test_a_failed_migration_leaves_the_version_2_file_as_it_was(
         assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == (
             "2",
         )
-        assert "ask_id" not in [row[1] for row in conn.execute("PRAGMA table_info(pages)")]
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(pages)")]
+        assert "ask_id" not in columns and "input_id" not in columns
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        assert not tables & {"asks", "inputs", "answers", "warc_roots"}
         assert conn.execute("SELECT COUNT(*) FROM pages WHERE question IS NOT NULL").fetchone() == (
             3,
         )
@@ -1752,7 +1774,7 @@ def test_a_failed_migration_leaves_the_version_2_file_as_it_was(
         conn.close()
     monkeypatch.undo()
     with Store(cfg, clock=clock) as store:  # the next start migrates it properly
-        assert store.meta_get("schema_version") == 3 and store.asks.count() == 2
+        assert store.meta_get("schema_version") == 4 and store.asks.count() == 2
 
 
 def test_a_store_from_a_newer_pastsearch_is_refused(cfg: Config, clock: FakeClock) -> None:
@@ -1912,3 +1934,637 @@ def test_a_missing_warc_record_names_no_path(store: Store, cfg: Config) -> None:
     for leak in (str(cfg.data_root), str(cfg.warc_root), "14.warc.gz", loc["warc_path"]):
         assert leak not in err["message"], leak
     assert str(cfg.warc_root) not in str(caught.value)
+
+
+# ------------------------------------------------------- schema 4 migration
+
+# What schema 3 (pastsearch/store.py at commit c869f88) added to the version-2 schema
+# above. A version-2 file migrated by that code and a new version-3 file both have
+# exactly these columns, in this order.
+V3_ADDITIONS = """
+ALTER TABLE pages ADD COLUMN ask_id INTEGER;
+ALTER TABLE captures ADD COLUMN ask_id INTEGER;
+ALTER TABLE budget ADD COLUMN wayback_requests INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS asks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asked_at TEXT NOT NULL,
+    tool TEXT,
+    question TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS asks_asked_at ON asks(asked_at);
+CREATE TABLE IF NOT EXISTS warc_roots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    added_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pages_ask ON pages(ask_id);
+CREATE INDEX IF NOT EXISTS captures_ask ON captures(ask_id);
+"""
+
+ZEBRA_URL = "http://zebra.example.com/crossing-2005.html"
+ZEBRA_MIRROR = "http://mirror.example.org/crossing-2005.html"
+
+
+def _write_v3_store(cfg: Config) -> None:
+    """A version-3 store file, written with the old schema, holding a row of every kind."""
+    cfg.data_root.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(cfg.db_path))
+    conn.executescript(V2_SCHEMA + V3_ADDITIONS)
+    conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '3')")
+    conn.execute(
+        "INSERT INTO asks(id, asked_at, tool, question) VALUES (1, ?, 'search_past', ?)",
+        (_iso_days_ago(1), "why did zebra crossings change?"),
+    )
+    pages = [
+        (1, ZEBRA_URL, "Zebra crossings", "zebra crossings were repainted in 2005",
+         "2005-06-01T00:00:00Z", "2005-05-10", "dateline", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+         "wayback/2026/02/28.warc.gz", 0, 1),
+        (2, "http://horse.example.net/", "Horses", "a horse page with no record",
+         "2009-01-01T00:00:00Z", None, "capture", None, None, None, None),
+    ]  # fmt: skip
+    for row in pages:
+        conn.execute(
+            "INSERT INTO pages(id, url, url_key, host, title, text, capture_ts, dateline, "
+            "date_basis, digest, source, warc_path, warc_offset, added_at, ask_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wayback', ?, ?, ?, ?)",
+            (*row[:2], url_key(row[1]), host_of(row[1]), *row[2:10], _iso_days_ago(2), row[10]),
+        )
+    conn.execute(
+        "INSERT INTO captures(page_id, url, url_key, capture_ts, source, added_at, ask_id) "
+        "VALUES (1, ?, ?, '2005-07-01T00:00:00Z', 'arquivo', ?, 1)",
+        (ZEBRA_MIRROR, url_key(ZEBRA_MIRROR), _iso_days_ago(2)),
+    )
+    conn.execute("INSERT INTO links VALUES (1, 'http://friend.example.net/', 'outlink')")
+    conn.execute("INSERT INTO budget VALUES ('2026-03-01', 1, 2, 3)")
+    conn.execute(
+        "INSERT INTO queue(url, host, reason, score, depth, added_at, state) "
+        "VALUES ('http://q.example.com/', 'q.example.com', 'model', 0.5, 0, ?, 'queued')",
+        (_iso_days_ago(1),),
+    )
+    conn.execute("INSERT INTO cdx_cache VALUES ('cdx:zebra', ?, '[]')", (T0 - 60,))
+    conn.execute(
+        "INSERT INTO warc_roots(id, path, added_at) VALUES (1, ?, ?)",
+        (str(cfg.data_root / "downloads"), _iso_days_ago(3)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _schema_rows(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    return conn.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+
+
+def test_a_version_3_store_is_migrated_to_4_in_place(cfg: Config, clock: FakeClock) -> None:
+    _write_v3_store(cfg)
+    with Store(cfg, clock=clock) as store:
+        conn = store._conn  # noqa: SLF001
+        assert store.meta_get("schema_version") == SCHEMA_VERSION == 4
+        assert [row[1] for row in conn.execute("PRAGMA table_info(pages)")] == PAGES_COLUMNS
+        assert [row[1] for row in conn.execute("PRAGMA table_info(inputs)")] == [
+            "id", "kind", "source_id", "licence", "licence_evidence", "root_id", "added_at",
+        ]  # fmt: skip
+        assert [row[1] for row in conn.execute("PRAGMA table_info(answers)")] == [
+            "answer_id", "url_key", "url", "hit_id", "created_at",
+        ]  # fmt: skip
+        indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        assert {"answers_created", "pages_input", "pages_ask", "captures_ask"} <= indexes
+
+        # Every old row reads as before, full-text index included.
+        hits = store.search_fts("zebra", date_from="2005", date_to="2005")
+        assert [hit.url for hit in hits] == [ZEBRA_URL]
+        assert [p.url for p in store.search_fts("horse")] == ["http://horse.example.net/"]
+        conn.execute("INSERT INTO pages_fts(pages_fts, rank) VALUES ('integrity-check', 1)")
+        assert store.page_info(1) == {
+            "id": 1, "url": ZEBRA_URL, "capture_ts": "2005-06-01T00:00:00Z",
+            "dateline": "2005-05-10", "source": "wayback",
+            "digest": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", "added_at": _iso_days_ago(2),
+            "input_id": None, "has_record": True,
+        }  # fmt: skip
+        page_info = store.page_info(2)
+        assert page_info is not None and page_info["has_record"] is False
+        ask = store.asks.get(1)
+        assert ask is not None and ask["question"] == "why did zebra crossings change?"
+        assert tuple(conn.execute("SELECT ask_id FROM pages WHERE id = 1").fetchone()) == (1,)
+        mirror = store.find_capture_id(ZEBRA_MIRROR)
+        assert mirror is not None and mirror[0] == 1 and mirror[1].source == "arquivo"
+        assert store.links_for(1) == ["http://friend.example.net/"]
+        assert store.budget_remaining()["wayback_requests"] == cfg.daily_wayback_requests - 3
+        assert [row["id"] for row in store.warc_roots()] == [1]
+        assert store.cache_get("cdx:zebra", 7) == []
+        assert [row["url"] for row in store.next_queued(5)] == ["http://q.example.com/"]
+        assert store.inputs.list() == []
+        assert _count(store, "SELECT COUNT(*) FROM answers") == 0
+        schema = _schema_rows(conn)
+        contents = sorted(conn.iterdump())
+
+    with Store(cfg, clock=clock) as again:  # a second open is a no-op
+        conn = again._conn  # noqa: SLF001
+        assert again.meta_get("schema_version") == 4
+        assert _schema_rows(conn) == schema
+        assert sorted(conn.iterdump()) == contents
+
+
+def test_a_new_store_and_a_migrated_one_have_the_same_schema(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    fresh = Config(archive_root=tmp_path / "fresh")
+    old2 = Config(archive_root=tmp_path / "old2")
+    old3 = Config(archive_root=tmp_path / "old3")
+    _write_v2_store(old2)
+    _write_v3_store(old3)
+
+    def columns(cfg: Config) -> dict[str, list[tuple[str, str]]]:
+        with Store(cfg, clock=clock) as store:
+            conn = store._conn  # noqa: SLF001
+            names = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE "
+                    "'pages_fts%' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                )
+            ]
+            return {
+                name: [(row[1], row[2]) for row in conn.execute(f"PRAGMA table_info({name})")]
+                for name in names
+            }
+
+    expected = columns(fresh)
+    assert "inputs" in expected and "answers" in expected
+    assert columns(old2) == expected
+    assert columns(old3) == expected
+
+
+# ------------------------------------------------------------- declared inputs
+
+
+@pytest.fixture
+def root_store(tmp_path: Path, clock: FakeClock) -> Iterator[tuple[Store, int]]:
+    """A store with one external WARC root registered; yields (store, root id)."""
+    folder = tmp_path / "downloads" / "crawl"
+    folder.mkdir(parents=True)
+    cfg = Config(archive_root=tmp_path / "archive", external_warc_roots=[folder])
+    with Store(cfg, clock=clock) as store:
+        yield store, store.register_warc_root(folder)
+
+
+def test_an_input_is_registered_once_and_read_back(
+    root_store: tuple[Store, int], clock: FakeClock
+) -> None:
+    store, root_id = root_store
+    made = store.inputs.register(
+        "cc-2009.05", kind="warc_root", source_id="commoncrawl", licence="  CC-BY-4.0  ",
+        licence_evidence="the terms page, read by the operator", root_id=root_id,
+    )  # fmt: skip
+    assert made == {
+        "id": "cc-2009.05", "kind": "warc_root", "source_id": "commoncrawl",
+        "licence": "CC-BY-4.0", "licence_evidence": "the terms page, read by the operator",
+        "root_id": root_id, "added_at": _iso_days_ago(0),
+    }  # fmt: skip
+    assert store.inputs.get("cc-2009.05") == made
+    clock.advance(3600)
+    again = store.inputs.register(
+        "cc-2009.05", kind="warc_root", source_id="commoncrawl", licence="CC-BY-4.0",
+        licence_evidence="the terms page, read by the operator", root_id=root_id,
+    )  # fmt: skip
+    assert again == made  # idempotent: nothing changed, added_at included
+    assert store.inputs.get("unknown") is None
+    with pytest.raises(ValueError):
+        store.inputs.get(5)  # type: ignore[arg-type]
+
+
+def test_a_conflicting_registration_names_the_field_not_its_values(
+    root_store: tuple[Store, int],
+) -> None:
+    store, root_id = root_store
+    other_root = root_id  # only one root exists; a different root id is tested below
+    base: dict[str, object] = {
+        "kind": "warc_root", "source_id": "bulk", "licence": "secret-licence-A",
+        "licence_evidence": "evidence-A", "root_id": root_id,
+    }  # fmt: skip
+    store.inputs.register("geo", **base)  # type: ignore[arg-type]
+    changes: dict[str, dict[str, object]] = {
+        "kind": {"kind": "delicious", "root_id": None},
+        "source_id": {"source_id": "commoncrawl"},
+        "licence": {"licence": "secret-licence-B"},
+        "licence_evidence": {"licence_evidence": "evidence-B"},
+    }
+    for field, change in changes.items():
+        with pytest.raises(ValueError, match=f"different {field}$") as caught:
+            store.inputs.register("geo", **{**base, **change})  # type: ignore[arg-type]
+        for value in ("secret-licence", "evidence-", "commoncrawl", "delicious"):
+            assert value not in str(caught.value)
+    # A second root, then the same id with that root: the root_id differs.
+    folder = Path(str(store.cfg.external_warc_roots[0])) / "more"
+    folder.mkdir()
+    second = store.register_warc_root(folder)
+    assert second != other_root
+    with pytest.raises(ValueError, match="different root_id$"):
+        store.inputs.register("geo", **{**base, "root_id": second})  # type: ignore[arg-type]
+    assert store.inputs.get("geo") == {**base, "id": "geo", "added_at": _iso_days_ago(0)}
+
+
+@pytest.mark.parametrize(
+    ("input_id", "fields", "message"),
+    [
+        ("", {}, "input id"),
+        ("Upper", {}, "input id"),
+        ("-lead", {}, "input id"),
+        (".lead", {}, "input id"),
+        ("a b", {}, "input id"),
+        ("a/b", {}, "input id"),
+        ("a" * 65, {}, "input id"),
+        ("ok\n", {}, "input id"),
+        (5, {}, "input id"),
+        (None, {}, "input id"),
+        ("ok", {"kind": "torrent"}, "kind"),
+        ("ok", {"kind": None}, "kind"),
+        ("ok", {"source_id": "nowhere"}, "source_id"),
+        ("ok", {"source_id": None}, "source_id"),
+        ("ok", {"licence": ""}, "licence"),
+        ("ok", {"licence": "   "}, "licence"),
+        ("ok", {"licence": "x" * 201}, "licence"),
+        ("ok", {"licence": "CC-BY\nX-Injected: 1"}, "licence"),
+        ("ok", {"licence": None}, "licence"),
+        ("ok", {"licence_evidence": "y" * 501}, "licence_evidence"),
+        ("ok", {"licence_evidence": None}, "licence_evidence"),
+        ("ok", {"kind": "warc_root", "root_id": None}, "root_id"),
+        ("ok", {"root_id": 1}, "root_id"),
+        ("ok", {"kind": "warc_root", "root_id": True}, "root_id"),
+        ("ok", {"kind": "warc_root", "root_id": "1"}, "root_id"),
+        ("ok", {"kind": "warc_root", "root_id": 999}, "root_id"),
+    ],
+)
+def test_bad_registrations_are_refused_and_write_nothing(
+    root_store: tuple[Store, int], input_id: object, fields: dict[str, object], message: str
+) -> None:
+    store, _ = root_store
+    values: dict[str, object] = {"kind": "delicious", "source_id": "delicious", "licence": "x"}
+    values.update(fields)
+    with pytest.raises(ValueError, match=message):
+        store.inputs.register(input_id, **values)  # type: ignore[arg-type]
+    assert store.inputs.list() == []
+
+
+def test_the_longest_and_shortest_ids_are_accepted_and_listed_in_order(store: Store) -> None:
+    for ident in ("b-2", "a" * 64, "0", "a.b_c-d"):
+        store.inputs.register(ident, kind="delicious", source_id="delicious", licence="unknown")
+    assert [row["id"] for row in store.inputs.list()] == sorted(["b-2", "a" * 64, "0", "a.b_c-d"])
+
+
+def test_add_page_with_an_undeclared_input_writes_nothing(store: Store, cfg: Config) -> None:
+    for bad in ("never-declared", 7):
+        with pytest.raises(ValueError, match="input"):
+            add(store, "http://example.com/a", "zebra", raw=b"<p>zebra</p>",
+                question="a question that must not be recorded", input_id=bad)  # fmt: skip
+    assert store.stats()["pages"] == 0
+    assert store.asks.count() == 0
+    assert list(cfg.warc_root.rglob("*.warc.gz")) == []
+    assert _count(store, "SELECT COUNT(*) FROM meta WHERE key LIKE 'warc_end:%'") == 0
+
+
+def test_the_input_is_stored_on_new_rows_and_kept_on_dedupe(store: Store) -> None:
+    for ident in ("dump-one", "dump-two"):
+        store.inputs.register(ident, kind="delicious", source_id="delicious", licence="unknown")
+    first, created = add(store, "http://example.com/a", "zebra", raw=b"<p>zebra</p>",
+                         input_id="dump-one")  # fmt: skip
+    assert created
+    info = store.page_info(first)
+    assert info is not None and info["input_id"] == "dump-one"
+    # The same bytes again, from another input: a sighting, and the row keeps its input.
+    again = add(store, "http://mirror.example.org/a", "zebra", raw=b"<p>zebra</p>",
+                capture_ts="2010-01-01T00:00:00Z", input_id="dump-two")  # fmt: skip
+    assert again == (first, False)
+    info = store.page_info(first)
+    assert info is not None and info["input_id"] == "dump-one"
+    # A page stored without an input has none.
+    plain, _ = add(store, "http://example.com/b", "horse", raw=b"<p>horse</p>")
+    info = store.page_info(plain)
+    assert info is not None and info["input_id"] is None
+
+
+def test_a_completed_text_only_row_keeps_its_input_or_takes_the_new_one(store: Store) -> None:
+    for ident in ("dump-one", "dump-two"):
+        store.inputs.register(ident, kind="delicious", source_id="delicious", licence="unknown")
+    for body, first_input, expected in (
+        (b"<p>one</p>", None, "dump-two"),
+        (b"<p>two</p>", "dump-one", "dump-one"),
+    ):
+        digest = sha1_b32(body)
+        snippet = Page(url="http://example.com/" + digest, host="", source="arquivo",
+                       digest=digest)  # fmt: skip
+        row_id, _ = store.add_page(snippet, "a snippet", input_id=first_input)
+        completed = add(store, "http://example.com/" + digest, "the body", raw=body,
+                        input_id="dump-two")  # fmt: skip
+        assert completed == (row_id, True)
+        info = store.page_info(row_id)
+        assert info is not None and info["input_id"] == expected and info["has_record"]
+
+
+# ---------------------------------------------------------------- answers log
+
+
+ANSWER_ID = re.compile(r"^a[a-z2-7]{26}$")
+
+
+def test_answer_ids_match_the_pattern_and_are_unique(store: Store) -> None:
+    ids = {store.answers.put([]) for _ in range(1000)}
+    assert len(ids) == 1000
+    assert all(ANSWER_ID.fullmatch(answer_id) for answer_id in ids)
+
+
+def test_an_answer_logs_its_urls_in_order_with_their_hit_ids(store: Store) -> None:
+    urls = [
+        "http://www.example.com/a",
+        "http://example.org/b",
+        "https://example.com/a/",  # the same url_key as the first: skipped
+        "http://example.net/c",
+    ]
+    answer = store.answers.put(urls, hit_ids=["h1", None, "h3", "h4"])
+    assert store.answers.urls(answer) == [urls[0], urls[1], urls[3]]
+    assert store.answers.has(answer, "http://example.com/a")  # by url_key
+    assert store.answers.has(answer, "http://example.org/b")
+    assert not store.answers.has(answer, "http://example.org/elsewhere")
+    assert store.answers.url_of(answer, "h1") == urls[0]
+    assert store.answers.url_of(answer, "h4") == urls[3]
+    assert store.answers.url_of(answer, "h3") is None  # its URL was a duplicate
+    assert store.answers.url_of(answer, "h9") is None
+    other = store.answers.put(["http://example.net/elsewhere"])
+    assert not store.answers.has(other, urls[0])  # answers never mix
+    assert store.answers.url_of(other, "h1") is None
+    empty = store.answers.put([])
+    assert ANSWER_ID.fullmatch(empty) and store.answers.urls(empty) == []
+    # Generators work, and no question text or window is kept anywhere.
+    gen = store.answers.put(url for url in ["http://example.com/z"])
+    assert store.answers.urls(gen) == ["http://example.com/z"]
+    assert [row[1] for row in store._conn.execute("PRAGMA table_info(answers)")] == [  # noqa: SLF001
+        "answer_id", "url_key", "url", "hit_id", "created_at",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["", "a", "a" * 26, "a" * 28, "A" + "a" * 26, "b" + "a" * 26, "a" + "1" * 26,
+     "a" + "a" * 26 + "\n", None, 5, b"a" + b"a" * 26],
+)  # fmt: skip
+def test_a_malformed_answer_id_is_simply_unknown(store: Store, bad_id: object) -> None:
+    store.answers.put(["http://example.com/a"], hit_ids=["h1"])
+    assert store.answers.has(bad_id, "http://example.com/a") is False  # type: ignore[arg-type]
+    assert store.answers.urls(bad_id) == []  # type: ignore[arg-type]
+    assert store.answers.url_of(bad_id, "h1") is None  # type: ignore[arg-type]
+
+
+def test_hit_id_of_is_the_inverse_of_url_of(store: Store, clock: FakeClock) -> None:
+    urls = ["http://www.example.com/a", "http://example.org/b", "https://example.com/a/"]
+    answer = store.answers.put(urls, hit_ids=["h1", None, "h3"])
+    assert store.answers.hit_id_of(answer, "http://example.com/a") == "h1"  # by url_key
+    assert store.answers.hit_id_of(answer, urls[0]) == "h1"  # the first spelling won
+    assert store.answers.hit_id_of(answer, "http://example.org/b") is None  # logged without one
+    assert store.answers.hit_id_of(answer, "http://example.net/c") is None  # not in the answer
+    other = store.answers.put(["http://example.net/c"], hit_ids=["h9"])
+    assert store.answers.hit_id_of(other, "http://example.com/a") is None  # answers never mix
+    for bad in (None, 5, "", "not a url"):
+        assert store.answers.hit_id_of(answer, bad) is None  # type: ignore[arg-type]
+    assert store.answers.hit_id_of("a" + "b" * 26, urls[0]) is None
+    assert store.answers.hit_id_of(None, urls[0]) is None  # type: ignore[arg-type]
+    clock.advance(ANSWER_RETENTION_S + 1)
+    assert store.answers.hit_id_of(answer, urls[0]) is None  # expired
+
+
+def test_has_is_false_for_a_url_it_cannot_read(store: Store) -> None:
+    answer = store.answers.put(["http://example.com/a"])
+    for url in (None, 5, "", "not a url"):
+        assert store.answers.has(answer, url) is False  # type: ignore[arg-type]
+    assert store.answers.url_of(answer, None) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("urls", "hit_ids"),
+    [
+        (["http://example.com/a", "http://example.com/b"], ["h1"]),
+        (["http://example.com/a"], ["h1", "h2"]),
+        ("http://example.com/a", None),
+        (b"http://example.com/a", None),
+        (None, None),
+        (["http://example.com/a"], "h1"),
+        (["http://example.com/a"], 5),
+        ([5], None),
+        (["   "], None),
+        (["not a url"], None),
+        (["http://example.com/a"], [5]),
+    ],
+)
+def test_put_refuses_bad_input_and_logs_nothing(
+    store: Store, urls: object, hit_ids: object
+) -> None:
+    with pytest.raises(ValueError):
+        store.answers.put(urls, hit_ids=hit_ids)  # type: ignore[arg-type]
+    assert _count(store, "SELECT COUNT(*) FROM answers") == 0
+
+
+def test_an_answer_lives_one_day(store: Store, clock: FakeClock) -> None:
+    answer = store.answers.put(["http://example.com/a"], hit_ids=["h1"])
+    clock.advance(ANSWER_RETENTION_S - 1)
+    assert store.answers.has(answer, "http://example.com/a")
+    assert store.answers.urls(answer) == ["http://example.com/a"]
+    assert store.answers.url_of(answer, "h1") == "http://example.com/a"
+    clock.advance(2)  # 24 h + 1 s
+    assert not store.answers.has(answer, "http://example.com/a")
+    assert store.answers.urls(answer) == []
+    assert store.answers.url_of(answer, "h1") is None
+    # The next put deletes the expired rows from the file, not only from the readers.
+    assert _count(store, "SELECT COUNT(*) FROM answers") == 1
+    store.answers.put(["http://example.org/new"])
+    assert _count(store, "SELECT COUNT(*) FROM answers WHERE url LIKE '%example.com%'") == 0
+
+
+def test_answers_purge(store: Store, clock: FakeClock) -> None:
+    old = store.answers.put(["http://example.com/old"])
+    clock.advance(3600)
+    new = store.answers.put(["http://example.com/new"])
+    assert store.answers.purge(1800) == 1
+    assert store.answers.urls(old) == [] and store.answers.urls(new) == ["http://example.com/new"]
+    assert store.answers.purge() == 0
+    assert store.answers.purge(0) == 1
+    assert store.answers.urls(new) == []
+    for bad in (-1, math.inf, math.nan, "1", True, None):
+        with pytest.raises(ValueError):
+            store.answers.purge(bad)  # type: ignore[arg-type]
+
+
+def test_an_answer_stamped_in_the_future_counts_as_expired(store: Store, clock: FakeClock) -> None:
+    near = store.answers.put(["http://example.com/near"])
+    clock.advance(-30)  # within the clock-skew slack
+    assert store.answers.has(near, "http://example.com/near")
+    far = store.answers.put(["http://example.com/far"])
+    clock.advance(-3600)  # an NTP correction: both rows now look an hour ahead
+    assert not store.answers.has(near, "http://example.com/near")
+    assert not store.answers.has(far, "http://example.com/far")
+    assert store.answers.purge() == 2
+
+
+def test_the_store_forgets_expired_answers_when_it_opens(cfg: Config, clock: FakeClock) -> None:
+    with Store(cfg, clock=clock) as store:
+        store.answers.put(["http://example.com/a", "http://example.com/b"])
+    clock.advance(2 * DAY)
+    with Store(cfg, clock=clock) as store:
+        assert _count(store, "SELECT COUNT(*) FROM answers") == 0
+
+
+def test_purge_drops_matching_answers_and_keeps_its_report_keys(store: Store) -> None:
+    add(store, "http://excluded.example.com/p", "zebra", raw=b"<p>zebra</p>")
+    answer = store.answers.put(
+        ["http://excluded.example.com/p", "http://kept.example.com/q"], hit_ids=["h1", "h2"]
+    )
+    asked: list[tuple[str, str | None]] = []
+
+    def excluded(url: str, capture_ts: str | None) -> bool:
+        asked.append((url, capture_ts))
+        return host_of(url) == "excluded.example.com"
+
+    counts = store.purge(excluded)
+    assert counts == {
+        "pages": 1,
+        "captures": 0,
+        "links": 0,
+        "warc_records_orphaned": 1,
+        "queue": 0,
+        "cache_rows": 0,
+    }
+    assert ("http://excluded.example.com/p", None) in asked  # an answer row has no capture
+    assert not store.answers.has(answer, "http://excluded.example.com/p")
+    assert store.answers.url_of(answer, "h1") is None
+    assert store.answers.urls(answer) == ["http://kept.example.com/q"]
+    assert _count(store, "SELECT COUNT(*) FROM answers") == 1
+    # Only answers rows match: still the same report keys, all zero.
+    store.answers.put(["http://excluded.example.com/again"])
+    assert store.purge(excluded) == dict.fromkeys(counts, 0)
+    assert _count(store, "SELECT COUNT(*) FROM answers WHERE url LIKE '%excluded%'") == 0
+
+
+# --------------------------------------------------------------- read helpers
+
+
+def test_search_fts_ids_gives_the_same_pages_with_their_row_ids(
+    store: Store, corpus: dict[str, int]
+) -> None:
+    # These bytes were also seen earlier, at a mirror: that sighting is what the Page
+    # reports, while the id stays the row that holds the text.
+    copied, _ = add(store, "http://copy.example.com/z", "A zebra copied twice.",
+                    raw=b"<p>z2</p>", capture_ts="2011-01-01T00:00:00Z")  # fmt: skip
+    add(store, "http://mirror.example.org/z", "A zebra copied twice.", raw=b"<p>z2</p>",
+        capture_ts="2009-03-03T00:00:00Z")  # fmt: skip
+    in_2009 = dict(store.search_fts_ids("copied", 10, date_from="2009", date_to="2009"))
+    assert list(in_2009) == [copied]
+    assert in_2009[copied].url == "http://mirror.example.org/z"
+    assert in_2009[copied].capture_ts == "2009-03-03T00:00:00Z"
+    for query, window in (
+        ("zebra", {}),
+        ("zebra", {"date_from": "2009", "date_to": "2009"}),
+        ("quantum", {"date_from": "2012-03-01", "date_to": "2012-03-01"}),
+        ("quantum OR zebra", {"date_to": "2010"}),
+        ("nothing-matches-this", {}),
+        ("zebra", {"date_from": "not a date"}),
+    ):
+        with_ids = store.search_fts_ids(query, 10, **window)
+        assert [page for _, page in with_ids] == store.search_fts(query, 10, **window)
+        for page_id, page in with_ids:
+            stored = store.get_page(page_id)
+            assert stored is not None and stored.digest == page.digest
+            assert store.get_text(page_id)
+    ids = [page_id for page_id, _ in store.search_fts_ids("zebra", 10)]
+    assert set(ids) == {
+        corpus["both"], corpus["zebra"], corpus["late_day"], corpus["undated"], copied,
+    }  # fmt: skip
+    assert store.search_fts_ids("zebra", 0) == [] and store.search_fts_ids("", 10) == []
+
+
+def test_find_capture_id_leads_to_the_row_holding_the_bytes(store: Store) -> None:
+    first, _ = add(store, "http://example.com/a", "the zebra text", raw=b"<p>zebra</p>",
+                   capture_ts="2005-06-01T00:00:00Z")  # fmt: skip
+    add(store, "http://mirror.example.org/a", "the zebra text", raw=b"<p>zebra</p>",
+        capture_ts="2004-01-01T00:00:00Z")  # fmt: skip
+    later, _ = add(store, "http://example.com/a", "a later version", raw=b"<p>later</p>",
+                   capture_ts="2009-01-01T00:00:00Z")  # fmt: skip
+    for url, when, expected_id in (
+        ("http://example.com/a", None, later),
+        ("http://example.com/a", "2005", first),
+        ("http://www.example.com/a/", "2010", later),
+        ("http://mirror.example.org/a", None, first),  # a sighting: the row with the bytes
+    ):
+        found = store.find_capture_id(url, when)
+        assert found is not None
+        assert found[0] == expected_id
+        assert found[1] == store.find_capture(url, when)
+    mirror = store.find_capture_id("http://mirror.example.org/a")
+    assert mirror is not None and mirror[1].url == "http://mirror.example.org/a"
+    assert mirror[1].capture_ts == "2004-01-01T00:00:00Z"
+    assert store.get_text(mirror[0]) == "the zebra text"
+    assert store.find_capture_id("http://example.net/never-stored") is None
+    assert store.find_capture_id("not a url") is None
+
+
+def test_page_info_describes_one_row(store: Store) -> None:
+    store.inputs.register("dump", kind="delicious", source_id="delicious", licence="unknown")
+    with_body, _ = add(store, "http://example.com/a", "zebra", raw=b"<p>zebra</p>",
+                       dateline="2009-06-01", capture_ts="2009-06-15T00:00:00Z",
+                       input_id="dump", question="must never show up in page_info")  # fmt: skip
+    text_only, _ = add(store, "http://example.com/b", "horse", source="arquivo")
+    info = store.page_info(with_body)
+    assert info == {
+        "id": with_body, "url": "http://example.com/a", "capture_ts": "2009-06-15T00:00:00Z",
+        "dateline": "2009-06-01", "source": "wayback", "digest": sha1_b32(b"<p>zebra</p>"),
+        "added_at": _iso_days_ago(0), "input_id": "dump", "has_record": True,
+    }  # fmt: skip
+    other = store.page_info(text_only)
+    assert other is not None and other["has_record"] is False and other["digest"] is None
+    assert other["source"] == "arquivo" and other["capture_ts"] is None
+    assert store.page_info(9999) is None
+    for bad in ("1", 1.0, True, None):
+        with pytest.raises(ValueError):
+            store.page_info(bad)  # type: ignore[arg-type]
+
+
+def test_held_captures_lists_rows_and_sightings_oldest_first(store: Store, cfg: Config) -> None:
+    url = "http://example.com/a"
+    first, _ = add(store, url, "one", raw=b"<p>one</p>", capture_ts="2006-01-01T00:00:00Z")
+    add(
+        store,
+        "https://www.example.com/a/",
+        "one",
+        raw=b"<p>one</p>",
+        capture_ts="2004-05-05T00:00:00Z",
+    )  # a sighting of the same bytes, another spelling
+    add(store, url, "two", raw=b"<p>two</p>", capture_ts="2005-01-01T00:00:00Z")
+    add(store, url, "one", raw=b"<p>one</p>", capture_ts="2006-01-01T00:00:00Z")  # repeat
+    add(store, url, "live", raw=b"<p>live</p>", source="live", capture_ts="2026-03-01T00:00:00Z")
+    add(store, url, "no time", source="arquivo")  # no capture time: not held
+    add(store, "http://example.com/other", "x", raw=b"<p>x</p>")
+    held = store.held_captures(url)
+    assert held == [
+        {"url": "https://www.example.com/a/", "capture_ts": "2004-05-05T00:00:00Z"},
+        {"url": url, "capture_ts": "2005-01-01T00:00:00Z"},
+        {"url": url, "capture_ts": "2006-01-01T00:00:00Z"},
+    ]
+    assert store.held_captures("http://www.example.com/a", "wayback") == held  # by url_key
+    assert store.held_captures(url, "live") == [{"url": url, "capture_ts": "2026-03-01T00:00:00Z"}]
+    assert store.held_captures(url, "arquivo") == []
+    assert store.held_captures("http://example.net/never") == []
+    assert store.held_captures("not a url") == []
+    for bad_source in ("nowhere", None):
+        with pytest.raises(ValueError):
+            store.held_captures(url, bad_source)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.held_captures(None)  # type: ignore[arg-type]
+    assert first
+
+    # The shape is what the exclusion ledger reads: held captures plus an empty CDX answer.
+    from pastsearch.ledger import ExclusionLedger
+
+    ledger = ExclusionLedger(cfg.ledger_path, clock=lambda: T0)
+    try:
+        nothing_held = store.held_captures("http://x.example.net/")
+        assert ledger.observe_cdx(url, 200, [], held=nothing_held) is None
+        assert ledger.observe_cdx(url, 200, [], held=held) is not None
+        assert ledger.is_excluded(url)
+    finally:
+        ledger.close()

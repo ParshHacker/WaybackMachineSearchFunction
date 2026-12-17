@@ -1,0 +1,12 @@
+{
+ "url": "lanterns.example.org/2005/03/kite-day.html",
+ "archived_snapshots": {
+  "closest": {
+   "status": "200",
+   "available": true,
+   "url": "http://web.archive.org/web/20050401120000/http://lanterns.example.org/2005/03/kite-day.html",
+   "timestamp": "20050401120000"
+  }
+ },
+ "timestamp": "20050401"
+}

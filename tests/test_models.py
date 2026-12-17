@@ -296,3 +296,43 @@ def test_a_hit_never_carries_per_person_identifiers_in_extra() -> None:
     text = json.dumps(envelope.ok({"results": [hit.to_dict()]}))
     for leak in ("someuser", "u-123"):
         assert leak not in text, leak
+
+
+# ------------------------------------------------------- Build 2: reserved extra keys
+
+
+def test_the_reserved_extra_keys_survive_the_scrub_and_identifiers_do_not() -> None:
+    from pastsearch.licences import scrub_identifiers
+    from pastsearch.models import RESERVED_EXTRA_KEYS
+
+    assert RESERVED_EXTRA_KEYS == (
+        "page_id", "input_id", "lanes", "families", "rrf", "raw_url", "tags", "points",
+        "num_comments", "hn_id",
+    )  # fmt: skip
+    reserved = {
+        "page_id": 12,
+        "input_id": "cc-2009",
+        "lanes": ["delicious", "local"],
+        "families": ["crowd", "text"],
+        "rrf": 0.0325,
+        "raw_url": "https://web.archive.org/web/20050601000000id_/http://example.com/",
+        # The tag values "author_x" and "author_someuser" name a person and go (contract 5.2:
+        # the test is about the value; a key "author_x" is kept by the frozen scrub).
+        "tags": ["zebra", "author_x", "author_someuser", "retro"],
+        "points": 42,
+        "num_comments": 7,
+        "hn_id": "8863",
+    }
+    identifiers = {"author": "someuser", "user_id": "u-123"}
+    hit = Hit(page=_page(), lane="hn", extra={**reserved, **identifiers})
+    expected = {**reserved, "tags": ["zebra", "retro"]}
+    assert hit.extra == expected
+    assert hit.to_dict()["extra"] == expected
+    assert scrub_identifiers({**reserved, **identifiers}) == expected
+    assert scrub_identifiers({"tags": ["author_x"]}) == {"tags": []}
+    text = json.dumps(hit.to_dict())
+    for leak in ("someuser", "u-123", "author_x"):
+        assert leak not in text, leak
+    # author_x as a list item (Algolia's HN _tags form) is dropped at any depth.
+    nested = Hit(page=_page(), lane="hn", extra={"hn_id": "1", "story": {"_tags": ["author_x"]}})
+    assert nested.extra == {"hn_id": "1", "story": {"_tags": []}}

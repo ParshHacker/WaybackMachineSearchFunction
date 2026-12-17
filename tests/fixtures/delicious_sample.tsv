@@ -1,0 +1,18 @@
+a2	uid7f3a01	http://example.com/zebra-2005.html	1109635200	zebra	late
+a1	uid7f3a01	https://www.example.com/zebra-2005.html	1100908800	zebra	crossings	roads
+a3	uid7f3a02	https://www.example.com/zebra-2005.html	1109635200	Zebra	ＳＴＲＩＰＥＳ	 safety 
+a4	uid7f3a03	https://www.example.com/zebra-2005.html	1113091200	zebra	crossings
+a5	uid7f3a04	https://www.example.com/zebra-2005.html	1121385600	roads	safety	zebra	author_d7
+a6	uid7f3a02	https://horse.example.org/	1115251200	horse	riding
+a7	uid7f3a03	http://stripes.example.net/a	1117584000	stripes	zebra
+a8	uid7f3a05	http://kites.example.org/	1123459200	kites	diy	papagaios
+a9	uid7f3a06	http://notags.example.com/	1126224000
+b0	uid7f3a05	http://dup.example.com/	1136073600	x		X	 x 
+b1	uid7f3a07	http://roads.example.com/	1128902400	roads	safety	crossings
+b2	uid7f3a08	http://safety.example.com/	1131667200	safety	bikes
+only	three	fields
+c1	uid7f3a09	ftp://files.example.com/	1109635200	zebra
+c2	uid7f3a09	http://bad-time.example.com/	notanumber	zebra
+c3	uid7f3a09	http://bad-time.example.com/	1109635200.5	zebra
+c4		http://nouser.example.com/	1109635200	zebra
+c5	uid7f3a09	http://	1109635200	zebra

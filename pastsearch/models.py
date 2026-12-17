@@ -33,6 +33,7 @@ __all__ = [
     "EVIDENCE_BASES",
     "PERIOD_EVIDENCE_LABELS",
     "PERIOD_LABELS",
+    "RESERVED_EXTRA_KEYS",
     "SOURCES",
     "Hit",
     "Page",
@@ -68,6 +69,29 @@ PERIOD_EVIDENCE_LABELS: tuple[str, ...] = PERIOD_EVIDENCE
 
 # What kind of human signal an ``evidence_date`` records (None: no such signal).
 EVIDENCE_BASES: tuple[str, ...] = ("bookmark", "listing", "citation", "post")
+
+# Keys of ``Hit.extra`` with one meaning across every lane (Build 2 contract 3.4);
+# no lane uses them for anything else, and ``licences.scrub_identifiers`` keeps them:
+#   page_id (int)       row id in the local store (lanes/local.py)
+#   input_id (str)      the declared bulk input the page came from (lanes/local.py)
+#   lanes (list[str])   every lane that found the URL, sorted (rank.py)
+#   families (list[str]) the signal families that agreed, sorted (rank.py)
+#   rrf (float)         the fused score before the agreement bonus (rank.py)
+#   raw_url (str)       a raw-bytes (id_) link to the capture (arquivo, wayback callers)
+#   tags (list[str])    at most 5 most frequent tags in the window (delicious)
+#   points, num_comments (int), hn_id (str)  story facts, never the author (hn)
+RESERVED_EXTRA_KEYS: tuple[str, ...] = (
+    "page_id",
+    "input_id",
+    "lanes",
+    "families",
+    "rrf",
+    "raw_url",
+    "tags",
+    "points",
+    "num_comments",
+    "hn_id",
+)
 
 
 @dataclass

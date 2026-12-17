@@ -1,5 +1,38 @@
 # Changelog
 
+## M2: search lanes, Wayback client, fetch chain
+
+Retrieval (Build 2): pastsearch can now search a period across its lanes, fetch a page as it was, and answer with exact, dated quotes. It still makes no request during the tests: every test is offline.
+
+- `pastsearch/net.py`: daily limits inside `Net` for the Archive and each lane host, spent when a request goes out, workers and `uncapped` included (`BudgetExhausted`); `ensure_budget` so nested tools share one cap of 6; public holds (`Net.hold`) and per-host pacing (`set_host_rate`) for Arquivo.pt, HN and Common Crawl, saved so they outlive a restart; the Archive 429 policy (Retry-After, else 15 minutes doubling to 24 hours, the third in a UTC day to midnight) and 900 s holds for a lane host's 429; the item search and metadata APIs join the 24-a-minute pool; new exceptions `BudgetExhausted`, `Excluded` and `NotArchived`; a redirect from the Archive to another host is never followed.
+- `pastsearch/config.py`: `daily_lane_requests` (YAML only) and `agent_model`, which goes into the User-Agent; Arquivo.pt, HN and Common Crawl on by default at one request a second.
+- `pastsearch/app.py`: `StoreDailyCounter` and `StoreNetState` give `Net` its daily counters and saved holds; `App.wayback` (one client per App) and `App.lanes(mode, names=None)`, both built on first use.
+- `pastsearch/store.py` (schema 4): an `inputs` registry and `pages.input_id`; an `answers` log of returned URLs and hit ids (24 hours, no question text) with `hit_id_of` for trails; `search_fts_ids`, `find_capture_id`, `page_info` and `held_captures`; in-place migration from schemas 2 and 3.
+- `pastsearch/lanes/` and `lanes/local.py`: the lane interface (`Window`, `LaneResult`, `LanePlan`, `build`, `finish_hits`, `hit_id_for`, `result_from_exception`) and the local full-text lane.
+- `pastsearch/wayback.py`: the Wayback Machine client over the documented CDX, availability and `id_` replay endpoints through `Net.get`, with caching, exclusion filtering of cached and fresh rows, `observe_cdx` on complete answers, `history` with A-B-A repeats merged, and a one-request `host_captures`.
+- `pastsearch/fetch.py` and `pastsearch/commoncrawl.py`: the fetch chain (live in local mode only, then Wayback, Common Crawl and the local store), every remote capture stored with its bytes, headers and capture time, every page checked against the ledger and the licence gate; `live_check`; the Common Crawl index client with collinfo, an inclusive Range and its own back-off.
+- `pastsearch/lanes/delicious.py`, `lanes/arquivo.py`, `lanes/hn.py`: the Delicious bookmark map (tab-separated tags, user ids never written, local mode only), Arquivo.pt full-text search, and Hacker News stories (local mode only), each one paced request per search.
+- `pastsearch/bulk_ingest.py`: `ingest_warc` indexes downloaded WARC and ARC files where they lie, under a declared input with its licence; Common Crawl files recognised by their warcinfo; per-file done markers; HTML only; no network.
+- `pastsearch/rank.py`: period tiers, a per-lane floor before reciprocal-rank fusion, a bonus for agreement between signal families, and at most 3 hits per voice.
+- `pastsearch/search.py`: `search_past` over every lane with coverage, dead pages and their archived copies (local mode), all within one cap of 6 Archive requests; `search` over the local store only, with no network at all.
+- `pastsearch/timeline.py`: buckets by year or month, split by period label.
+- `pastsearch/trails.py`: next steps that lead only to URLs the same answer returned.
+- `pastsearch/answer_extractive.py`: `extractive_answer`, quotes that are exact substrings of stored text within the quote ceilings, sorted into the period and later copies, with an opening that counts pages.
+- `pastsearch/citecheck.py`: `validate`, which checks every quote of an answer against the store, the ledger, the licence gate and the quote ceilings.
+- `pastsearch/cli.py`: in-process commands `search-past`, `search`, `fetch`, `history` (also by answer and hit id), `host-as-of` (local mode only), `ingest-delicious` (which declares its input) and `ingest-warc`; each prints one envelope.
+- `pyproject.toml`: the EDGI `wayback` package is removed; every Wayback call goes through `Net` (recorded in `DECISIONS.md` as a deviation from the brief).
+- Integration:
+  - `App.wayback` and `App.lanes` wired; the stand-ins of the module tests still work by instance assignment.
+  - An end-to-end offline scenario (`tests/test_e2e_build2.py`): ingest a Delicious sample through the CLI, search 2005, fetch the top hit through a mocked Wayback Machine, find it again locally, and answer with citations that validate; shared mode shows no Delicious data.
+  - Property tests (`tests/test_properties_build2.py`), 50 seeded cases each with a control: no tool call sends more than 6 Archive requests; a spent day stops every path; no path shows an excluded or licence-gated row; `search` sends nothing; every quote is exact and validates; `uncapped=True` appears nowhere outside `net.py`.
+  - `Answers.hit_id_of` for trails; `Net.get` refuses a redirect out of the Archive; a CDX answer filtered to status 200 is no longer taken as complete, so a page held only as redirects is never recorded as vanished.
+  - Every test is offline. The suite was also run once with every non-loopback connection refused, and passed.
+- `DECISIONS.md` records each Build 2 decision and the deviations from the contract, and brings the M0 and M1a network and open-item entries up to date.
+
+Tests: **3292 passed, 1 skipped** (`python -m pytest -q`, Python 3.15.2 on the dev machine; the skip is a POSIX-only file-name test). `ruff check .` and `ruff format --check .` are clean.
+
+Not yet done: the HTTP API, the MCP server and the companion page (M3); a CLI that talks to a running server; the `archive_permission.json` gate and the multi-page host sweep; a run on the Python 3.12 host. Nothing has been sent to a real archive.
+
 ## M1a: shared contracts
 
 The contracts every later lane, tool and route builds on. Still no lane talks to a real service, and every test is offline.

@@ -1,0 +1,46 @@
+{
+ "serviceName": "Arquivo.pt - Full-text search API (fixture, invented)",
+ "linkToService": "https://arquivo.pt/textsearch",
+ "next_page": "https://arquivo.pt/textsearch?q=papagaios&offset=2&maxItems=2",
+ "previous_page": null,
+ "estimated_nr_results": 2,
+ "request_parameters": {
+  "q": "papagaios",
+  "from": "20050101000000",
+  "to": "20071231235959",
+  "offset": 0,
+  "maxItems": 2
+ },
+ "response_items": [
+  {
+   "title": "Papagaios de papel - diario",
+   "originalURL": "http://papagaios.example.org/diario/",
+   "linkToArchive": "https://arquivo.pt/wayback/20060403101500/http://papagaios.example.org/diario/",
+   "tstamp": "20060403101500",
+   "digest": "jfkmz5mh26jrm2ewacn7ubz5ndbtswb2",
+   "mimeType": "text/html",
+   "linkToScreenshot": "https://arquivo.pt/screenshot?url=http%3A%2F%2Fpapagaios.example.org%2Fdiario%2F&ts=20060403101500",
+   "linkToNoFrame": "https://arquivo.pt/noFrame/replay/20060403101500/http://papagaios.example.org/diario/",
+   "linkToOriginalFile": "https://arquivo.pt/noFrame/replay/20060403101500id_/http://papagaios.example.org/diario/",
+   "linkToMetadata": "https://arquivo.pt/textsearch?metadata=http://papagaios.example.org/diario//20060403101500",
+   "collection": "FIXTURE-COLLECTION",
+   "linkToExtractedText": "https://arquivo.pt/textextracted?m=http://papagaios.example.org/diario//20060403101500",
+   "snippet": "Como construir <em>papagaios</em> de papel com cana e cola..."
+  },
+  {
+   "title": "Festival de papagaios",
+   "originalURL": "http://festa.example.com/papagaios.html",
+   "linkToArchive": "https://arquivo.pt/wayback/20070511090000/http://festa.example.com/papagaios.html",
+   "tstamp": "20070511090000",
+   "digest": "maxwc43fblqrzcjkg5akmhn3aoraepau",
+   "mimeType": "text/html",
+   "linkToScreenshot": "https://arquivo.pt/screenshot?url=http%3A%2F%2Ffesta.example.com%2Fpapagaios.html&ts=20070511090000",
+   "linkToNoFrame": "https://arquivo.pt/noFrame/replay/20070511090000/http://festa.example.com/papagaios.html",
+   "linkToOriginalFile": "https://arquivo.pt/noFrame/replay/20070511090000id_/http://festa.example.com/papagaios.html",
+   "linkToMetadata": "https://arquivo.pt/textsearch?metadata=http://festa.example.com/papagaios.html/20070511090000",
+   "collection": "FIXTURE-COLLECTION",
+   "linkToExtractedText": "https://arquivo.pt/textextracted?m=http://festa.example.com/papagaios.html/20070511090000",
+   "snippet": "O festival de <em>papagaios</em> realiza-se em maio..."
+  }
+ ]
+}

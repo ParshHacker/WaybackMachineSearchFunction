@@ -10,10 +10,14 @@ import pytest
 from pastsearch import __version__
 from pastsearch.config import (
     CONTACT_PLACEHOLDER,
+    DAILY_LANE_NAMES,
+    DEFAULT_DAILY_LANE_REQUESTS,
     DEFAULT_DENY_HOSTS,
     DEFAULT_PLANS,
     DEFAULT_SHALLOW_PATTERNS,
     LEDGER_KEY_ENV,
+    MAX_AGENT_MODEL_CHARS,
+    MAX_DAILY_LANE_REQUESTS,
     MAX_DAILY_WAYBACK_REQUESTS,
     MAX_LANE_PER_SECOND,
     MODES,
@@ -631,6 +635,8 @@ ALL_FIELDS = (
     "hn_per_second",
     "commoncrawl_per_second",
     "enable_delicious",
+    "daily_lane_requests",  # Build 2
+    "agent_model",  # Build 2
 )
 
 EXPECTED_PLANS = {
@@ -1238,3 +1244,158 @@ def test_a_yaml_syntax_error_never_quotes_the_file(tmp_path: Path, text: str) ->
     assert "Zq9secret" not in message
     assert str(path) in message and "line" in message
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+# ------------------------------------------------- Build 2: daily lane requests
+
+EXPECTED_DAILY_LANES = {"arquivo": 500, "hn": 500, "commoncrawl": 500, "ia_items": 100}
+
+
+def test_daily_lane_requests_default_and_are_copies() -> None:
+    assert DAILY_LANE_NAMES == ("arquivo", "hn", "commoncrawl", "ia_items")
+    assert dict(DEFAULT_DAILY_LANE_REQUESTS) == EXPECTED_DAILY_LANES
+    assert MAX_DAILY_LANE_REQUESTS == 100000
+    first, second = Config(), Config()
+    assert first.daily_lane_requests == EXPECTED_DAILY_LANES
+    first.daily_lane_requests["hn"] = 1
+    assert second.daily_lane_requests["hn"] == 500
+    assert DEFAULT_DAILY_LANE_REQUESTS["hn"] == 500
+    with pytest.raises(TypeError):
+        DEFAULT_DAILY_LANE_REQUESTS["hn"] = 1  # type: ignore[index]
+
+
+def test_a_partial_daily_lane_mapping_is_merged_over_the_default() -> None:
+    given = {"hn": 0, "ia_items": MAX_DAILY_LANE_REQUESTS}
+    c = Config(daily_lane_requests=given)
+    assert c.daily_lane_requests == {
+        "arquivo": 500,
+        "hn": 0,  # zero: the lane sends nothing that day
+        "commoncrawl": 500,
+        "ia_items": 100000,
+    }
+    assert given == {"hn": 0, "ia_items": 100000}  # the caller's mapping is not changed
+    assert c.daily_lane_requests is not given
+    assert Config(daily_lane_requests={}).daily_lane_requests == EXPECTED_DAILY_LANES
+
+
+@pytest.mark.parametrize(
+    ("value", "words"),
+    [
+        ({"wayback": 10}, "unknown lane"),  # the Archive has daily_wayback_requests
+        ({"arquivo": 1, "delicious": 1}, "unknown lane"),
+        ({"hn": -1}, "hn"),
+        ({"hn": MAX_DAILY_LANE_REQUESTS + 1}, "hn"),
+        ({"hn": True}, "hn"),
+        ({"hn": 1.5}, "hn"),
+        ({"hn": 10.0}, "hn"),
+        ({"hn": "5"}, "hn"),
+        ({"hn": None}, "hn"),
+        ([("hn", 5)], "mapping"),
+        ("hn=5", "mapping"),
+        (None, "mapping"),
+    ],
+)
+def test_bad_daily_lane_requests_are_refused(value: object, words: str) -> None:
+    with pytest.raises(ValueError, match="daily_lane_requests") as info:
+        Config(daily_lane_requests=value)  # type: ignore[arg-type]
+    assert words in str(info.value)
+
+
+def test_daily_lane_requests_from_yaml_are_merged(tmp_path: Path) -> None:
+    path = write_yaml(tmp_path, "daily_lane_requests:\n  arquivo: 0\n  commoncrawl: 25\n")
+    c = load_config(path, env={})
+    assert c.daily_lane_requests == {"arquivo": 0, "hn": 500, "commoncrawl": 25, "ia_items": 100}
+    blank = write_yaml(tmp_path, "daily_lane_requests: {}\n", name="blank.yaml")
+    assert load_config(blank, env={}).daily_lane_requests == EXPECTED_DAILY_LANES
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "daily_lane_requests: {wayback: 5}\n",
+        "daily_lane_requests: {hn: -1}\n",
+        "daily_lane_requests: {hn: 100001}\n",
+        "daily_lane_requests: {hn: yes}\n",
+        "daily_lane_requests: {hn: 2.5}\n",
+        "daily_lane_requests: [hn, 5]\n",
+        "daily_lane_requests: 500\n",
+    ],
+)
+def test_bad_yaml_daily_lane_requests_raise_value_error(tmp_path: Path, text: str) -> None:
+    path = write_yaml(tmp_path, text)
+    with pytest.raises(ValueError, match="daily_lane_requests"):
+        load_config(path, env={})
+
+
+def test_daily_lane_requests_are_never_read_from_the_environment(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="PASTSEARCH_DAILY_LANE_REQUESTS.*YAML"):
+        load_config(env={"PASTSEARCH_DAILY_LANE_REQUESTS": "hn=0"})
+    path = write_yaml(tmp_path, "daily_lane_requests: {hn: 7}\n")
+    c = load_config(path, env={"PASTSEARCH_DAILY_LANE_REQUESTS": "  "})  # blank counts as unset
+    assert c.daily_lane_requests["hn"] == 7
+    assert load_config(env={"PASTSEARCH_HN_DAILY": "1"}) == Config()
+
+
+# ------------------------------------------------------- Build 2: agent model
+
+
+def test_agent_model_is_empty_by_default_and_leaves_the_user_agent_alone() -> None:
+    c = Config()
+    assert c.agent_model == ""
+    assert c.user_agent == f"pastsearch/{__version__} (+{CONTACT_PLACEHOLDER})"
+
+
+def test_agent_model_is_named_in_the_user_agent() -> None:
+    c = Config(agent_model="  example-model-2  ")
+    assert c.agent_model == "example-model-2"  # trimmed
+    assert c.user_agent == (
+        f"pastsearch/{__version__} (+{CONTACT_PLACEHOLDER}; agent model example-model-2)"
+    )
+    real = Config(contact="mailto:operator@example.org", agent_model="tiny-lm v1.0")
+    assert real.user_agent == (
+        f"pastsearch/{__version__} (+mailto:operator@example.org; agent model tiny-lm v1.0)"
+    )
+    assert Config(agent_model="   ").user_agent == Config().user_agent  # blank means unset
+
+
+def test_agent_model_comes_from_the_environment_or_yaml(tmp_path: Path) -> None:
+    assert load_config(env={"PASTSEARCH_AGENT_MODEL": "model-a"}).agent_model == "model-a"
+    path = write_yaml(tmp_path, "agent_model: model-b\n")
+    assert load_config(path, env={}).agent_model == "model-b"
+    assert load_config(path, env={"PASTSEARCH_AGENT_MODEL": "model-c"}).agent_model == "model-c"
+    assert load_config(path, env={"PASTSEARCH_AGENT_MODEL": " "}).agent_model == "model-b"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "m" * (MAX_AGENT_MODEL_CHARS + 1),
+        "model (beta)",
+        "model)",
+        "model; evil",
+        "modèle",
+        "model\nX-Injected: 1",
+        "model\tname",
+        "model\x7f",
+        42,
+        None,
+    ],
+)
+def test_bad_agent_models_are_refused_without_echoing_them(value: object) -> None:
+    with pytest.raises(ValueError, match="agent_model") as info:
+        Config(agent_model=value)  # type: ignore[arg-type]
+    if isinstance(value, str):
+        assert value.strip() not in str(info.value)
+
+
+def test_agent_model_limits_are_inclusive() -> None:
+    assert MAX_AGENT_MODEL_CHARS == 80
+    longest = "m" * MAX_AGENT_MODEL_CHARS
+    assert Config(agent_model=longest).agent_model == longest
+    printable = "A-z 0~9 !\"#$%&'*+,./:<=>?@[\\]^_`{|}"
+    assert Config(agent_model=printable).agent_model == printable
+
+
+def test_a_bad_agent_model_from_the_environment_is_refused() -> None:
+    with pytest.raises(ValueError, match="agent_model"):
+        load_config(env={"PASTSEARCH_AGENT_MODEL": "model (beta)"})

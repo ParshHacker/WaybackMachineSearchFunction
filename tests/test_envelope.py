@@ -29,8 +29,11 @@ from pastsearch.envelope import (
 )
 from pastsearch.net import (
     ArchiveBusy,
+    BudgetExhausted,
     CapExceeded,
+    Excluded,
     NetError,
+    NotArchived,
     Offline,
     PastsearchError,
     RateLimited,
@@ -447,6 +450,45 @@ def test_a_declared_kind_with_an_unusable_retry_after_still_maps() -> None:
     env = from_exception(_Throttled("slow down", math.nan))
     assert env["error"]["kind"] == "rate_limited"
     assert env["error"]["retry_after_s"] is None
+
+
+@pytest.mark.parametrize(
+    ("exc", "kind", "status", "message", "retry"),
+    [
+        (
+            BudgetExhausted(
+                "the daily hn request limit is used up; it resets at 00:00 UTC",
+                name="hn",
+                retry_after_s=43199.2,
+            ),
+            "budget_exhausted",
+            429,
+            "the daily hn request limit is used up; it resets at 00:00 UTC",
+            43200,
+        ),
+        (Excluded(), "excluded", 451, "that address is excluded from this service", None),
+        (NotArchived(), "not_found", 404, "no copy of that address was found", None),
+    ],
+)
+def test_the_build2_exceptions_map_to_their_kinds(
+    exc: PastsearchError, kind: str, status: int, message: str, retry: int | None
+) -> None:
+    env = from_exception(exc)
+    assert env["error"] == {"kind": kind, "message": message, "retry_after_s": retry}
+    assert http_status(env) == status
+    text = roundtrip(env)
+    assert "://" not in text and "example." not in text  # no address is echoed back
+
+
+def test_budget_exhausted_just_before_midnight_still_asks_for_a_second() -> None:
+    exc = BudgetExhausted(
+        "the daily wayback request limit is used up; it resets at 00:00 UTC",
+        name="wayback",
+        retry_after_s=1.0,
+    )
+    env = from_exception(exc)
+    assert env["error"]["retry_after_s"] == 1
+    assert env["error"]["message"].startswith("the daily wayback request limit")
 
 
 def test_from_exception_carries_coverage_and_request() -> None:

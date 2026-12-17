@@ -11,22 +11,39 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 import pastsearch.app as app_module
 from pastsearch import licences
-from pastsearch.app import App
-from pastsearch.config import Config
+from pastsearch.app import (
+    LANE_REQUESTS_KEY,
+    NET_STATE_KEY,
+    App,
+    StoreDailyCounter,
+    StoreNetState,
+)
+from pastsearch.config import Config, load_config
 from pastsearch.extract import decode_html, extract
 from pastsearch.ledger import ExclusionLedger, hmac_prefix
 from pastsearch.licences import load_sources
 from pastsearch.models import Page
-from pastsearch.net import ArchiveBusy, CapExceeded, Net, NetError, Offline, answer_budget
+from pastsearch.net import (
+    ArchiveBusy,
+    BudgetExhausted,
+    CapExceeded,
+    Net,
+    NetError,
+    Offline,
+    RateLimited,
+    answer_budget,
+)
 from pastsearch.store import Store
 from pastsearch.util import sha1_b32, to_iso
 from tests.helpers import FakeClock, FakeServer, Responder, fail_with
@@ -520,3 +537,205 @@ def test_only_one_app_at_a_time_sends_to_the_archive(cfg: Config, clock: FakeClo
         assert server_one.calls == 1 and server_two.calls == 2
     finally:
         cli_app.close()
+
+
+# ------------------------------------------- Build 2: clocks, daily counts, holds
+
+ARQUIVO_URL = "https://arquivo.pt/textsearch?q=netbook"
+DAY = 86400.0
+
+
+def test_app_keeps_both_clocks(cfg: Config, clock: FakeClock) -> None:
+    def wall() -> float:
+        return clock() + 7.0
+
+    with App(cfg, httpx.MockTransport(FakeServer(clock)), clock=clock, wall_clock=wall) as app:
+        assert app.clock is clock
+        assert app.wall_clock is wall
+
+
+def test_the_daily_wayback_count_is_the_stores_budget(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(replace(cfg, daily_wayback_requests=3), clock)
+    with app:
+        counter = StoreDailyCounter(app.store, app.cfg, clock)
+        assert counter.remaining("wayback") == 3
+        counter.spend("wayback", 2)
+        assert counter.remaining("wayback") == 1
+        assert app.store.budget_remaining()["wayback_requests"] == 1
+        counter.spend("wayback")
+        counter.spend("wayback", 4)
+        assert counter.remaining("wayback") == 0  # never below 0
+        clock.advance(DAY)
+        assert counter.remaining("wayback") == 3
+
+
+def test_a_lane_count_is_kept_per_utc_day(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(replace(cfg, daily_lane_requests={"hn": 3}), clock)
+    with app:
+        counter = StoreDailyCounter(app.store, app.cfg, clock)
+        counter.spend("hn", 2)
+        assert counter.remaining("hn") == 1
+        assert app.store.meta_get(LANE_REQUESTS_KEY.format(name="hn", day="2026-03-01")) == 2
+        assert LANE_REQUESTS_KEY == "lane_requests:{name}:{day}"
+        assert counter.remaining("arquivo") == 500 and counter.remaining("ia_items") == 100
+        counter.spend("hn", 5)
+        assert counter.remaining("hn") == 0  # never below 0
+        assert app.store.budget_remaining()["wayback_requests"] == cfg.daily_wayback_requests
+        clock.advance(DAY / 2 - 1)  # 23:59:59 UTC, the same day
+        assert counter.remaining("hn") == 0
+        clock.advance(1)  # 00:00 UTC: a new day
+        assert counter.remaining("hn") == 3
+        counter.spend("hn", 0)
+        assert app.store.meta_get("lane_requests:hn:2026-03-02") == 0
+
+
+@pytest.mark.parametrize("name", ["delicious", "", "WAYBACK", None, "lane_requests"])
+def test_the_daily_counter_refuses_an_unknown_name(
+    cfg: Config, clock: FakeClock, name: object
+) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        counter = StoreDailyCounter(app.store, app.cfg, clock)
+        with pytest.raises(ValueError):
+            counter.remaining(name)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            counter.spend(name)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("n", [-1, True, 1.5, "1", None])
+def test_the_daily_counter_refuses_a_bad_amount(cfg: Config, clock: FakeClock, n: object) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        counter = StoreDailyCounter(app.store, app.cfg, clock)
+        for name in ("hn", "wayback"):
+            with pytest.raises(ValueError):
+                counter.spend(name, n)  # type: ignore[arg-type]
+        assert counter.remaining("hn") == 500
+        assert counter.remaining("wayback") == cfg.daily_wayback_requests
+
+
+def test_an_unreadable_lane_count_reads_as_nothing_spent(
+    cfg: Config, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        app.store.meta_set("lane_requests:arquivo:2026-03-01", "lots")
+        counter = StoreDailyCounter(app.store, app.cfg, clock)
+        with caplog.at_level(logging.WARNING, logger="pastsearch"):
+            assert counter.remaining("arquivo") == 500
+        assert "unreadable" in caplog.text
+
+
+class _WatchedStore:
+    """A store whose meta reads and writes note whether the counter's lock was held."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.lock: Any = None
+        self.unlocked: list[str] = []
+
+    def meta_get(self, key: str, default: object = None) -> object:
+        if not self.lock.locked():
+            self.unlocked.append(f"get {key}")
+        return self.store.meta_get(key, default)
+
+    def meta_set(self, key: str, value: object) -> None:
+        if not self.lock.locked():
+            self.unlocked.append(f"set {key}")
+        self.store.meta_set(key, value)
+
+
+def test_a_lane_count_is_read_added_and_written_under_one_lock(
+    cfg: Config, clock: FakeClock
+) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        watched = _WatchedStore(app.store)
+        counter = StoreDailyCounter(watched, app.cfg, clock)  # type: ignore[arg-type]
+        watched.lock = counter._lock  # noqa: SLF001 - the lock the contract asks for
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for _ in range(40):
+                pool.submit(counter.spend, "commoncrawl")
+        assert counter.remaining("commoncrawl") == 460
+        assert watched.unlocked == []
+
+
+def test_the_net_state_is_kept_in_the_store(cfg: Config, clock: FakeClock) -> None:
+    app, _ = make_app(cfg, clock)
+    with app:
+        state = StoreNetState(app.store)
+        assert state.load() == {}
+        saved = {"holds": {"arquivo.pt": 1772369000.0}}
+        state.save(saved)
+        assert state.load() == saved
+        assert app.store.meta_get(NET_STATE_KEY) == saved and NET_STATE_KEY == "net_state"
+        app.store.meta_set(NET_STATE_KEY, ["not", "a", "mapping"])
+        assert state.load() == {}
+
+
+def test_holds_outlive_a_restart(cfg: Config, clock: FakeClock) -> None:
+    first, _ = make_app(cfg, clock)
+    with first:
+        first.net.hold("web.archive.org", 3600)
+        first.net.hold(ARQUIVO_URL, 60)
+    clock.advance(600.0)
+    second, server = make_app(cfg, clock)
+    with second:
+        assert second.net.held_for("https://web.archive.org/x") == 3000.0
+        assert second.net.holds() == {"archive.org": 3000.0}  # the expired one is gone
+        with answer_budget(6), pytest.raises(RateLimited):
+            second.net.get(CDX_URL, kind="cdx")
+        assert second.net.get(ARQUIVO_URL, kind="other").status_code == 200
+    assert server.hosts() == ["arquivo.pt"]
+
+
+def test_an_archive_429_count_outlives_a_restart(cfg: Config, clock: FakeClock) -> None:
+    first, _ = make_app(cfg, clock, lambda request: httpx.Response(429))
+    with first, answer_budget(6), pytest.raises(RateLimited) as one:
+        first.net.get(CDX_URL, kind="cdx")
+    assert one.value.retry_after == 900.0
+    clock.advance(900.0)
+    second, _ = make_app(cfg, clock, lambda request: httpx.Response(429))
+    with second, answer_budget(6), pytest.raises(RateLimited) as two:
+        second.net.get(CDX_URL, kind="cdx")
+    assert two.value.retry_after == 1800.0  # the second of the day, not a fresh first
+
+
+def test_a_zero_daily_cap_in_yaml_refuses_that_lane(tmp_path: Path, clock: FakeClock) -> None:
+    path = tmp_path / "pastsearch.yaml"
+    path.write_text(
+        f"archive_root: {(tmp_path / 'archive').as_posix()}\n"
+        f"models_root: {(tmp_path / 'models').as_posix()}\n"
+        "daily_lane_requests:\n  arquivo: 0\n",
+        encoding="utf-8",
+    )
+    app, server = make_app(load_config(path, env={}), clock)
+    with app:
+        with pytest.raises(BudgetExhausted) as info:
+            app.net.get(ARQUIVO_URL, kind="other")
+        assert info.value.name == "arquivo" and info.value.retry_after_s == DAY / 2
+        hn = app.net.get("https://hn.algolia.com/api/v1/search?query=x", kind="other")
+        assert hn.status_code == 200
+        assert app.net.status()["daily"]["arquivo"] == 0
+        assert app.net.status()["daily"]["hn"] == 499
+    assert server.hosts() == ["hn.algolia.com"]
+
+
+def test_the_apps_net_spends_the_stores_daily_wayback_budget(cfg: Config, clock: FakeClock) -> None:
+    app, server = make_app(replace(cfg, daily_wayback_requests=2), clock)
+    with app:
+        with answer_budget(6):
+            app.net.get(CDX_URL, kind="cdx")
+            app.net.get(RAW_URL, kind="wayback_page")
+            assert app.store.budget_remaining()["wayback_requests"] == 0
+            with pytest.raises(BudgetExhausted) as info:
+                app.net.get(CDX_URL, kind="cdx")
+        assert info.value.name == "wayback"
+        with pytest.raises(BudgetExhausted):
+            app.net.get(CDX_URL, kind="cdx", uncapped=True)  # no flag lifts the daily limit
+        app.net.get(ARQUIVO_URL, kind="other")
+        assert app.store.meta_get("lane_requests:arquivo:2026-03-01") == 1
+        clock.advance(DAY)
+        with answer_budget(6):
+            app.net.get(CDX_URL, kind="cdx")  # a new UTC day
+    assert server.calls == 4

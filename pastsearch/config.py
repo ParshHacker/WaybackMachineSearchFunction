@@ -16,8 +16,9 @@ top, in this order (a later layer wins):
    separator (``os.pathsep``: ``:`` on Linux, ``;`` on Windows); paths may
    start with ``~``. An empty variable counts as not set, so a blank entry in
    a compose file can never wipe the deny list; clear a list in the YAML file
-   instead. ``plans`` is a nested mapping and is read from the YAML file
-   only; ``PASTSEARCH_PLANS`` is refused rather than silently ignored.
+   instead. ``plans`` and ``daily_lane_requests`` are nested mappings and are
+   read from the YAML file only; ``PASTSEARCH_PLANS`` and
+   ``PASTSEARCH_DAILY_LANE_REQUESTS`` are refused rather than silently ignored.
 
 The six derived paths (``data_root``, ``warc_root``, ``delicious_root``,
 ``wishlist_path``, ``ledger_path``, ``keys_db_path``) follow ``archive_root``
@@ -56,12 +57,16 @@ from pastsearch.util import host_matches, host_of
 __all__ = [
     "CONFIG_ENV",
     "CONTACT_PLACEHOLDER",
+    "DAILY_LANE_NAMES",
+    "DEFAULT_DAILY_LANE_REQUESTS",
     "DEFAULT_DENY_HOSTS",
     "DEFAULT_PLANS",
     "DEFAULT_SHALLOW_PATTERNS",
     "ENV_PREFIX",
     "LEDGER_KEY_ENV",
+    "MAX_AGENT_MODEL_CHARS",
     "MAX_CDX_PER_MINUTE",
+    "MAX_DAILY_LANE_REQUESTS",
     "MAX_DAILY_WAYBACK_REQUESTS",
     "MAX_LANE_PER_SECOND",
     "MAX_PER_ANSWER_CAP",
@@ -101,6 +106,23 @@ MAX_DAILY_WAYBACK_REQUESTS = 50000
 # The other public archives (Arquivo.pt, HN search, the Common Crawl index)
 # get a polite pace too; no configuration may push a lane past this.
 MAX_LANE_PER_SECOND = 5.0
+
+# Requests a day to each of the other services, counted by net.Net (the
+# Archive's own daily count is daily_wayback_requests). "ia_items" is the
+# Archive's item search and metadata APIs, which also count as Wayback
+# requests. 0 means the lane sends nothing that day. YAML only; a partial
+# mapping is merged over these defaults.
+DAILY_LANE_NAMES: tuple[str, ...] = ("arquivo", "hn", "commoncrawl", "ia_items")
+DEFAULT_DAILY_LANE_REQUESTS: Mapping[str, int] = MappingProxyType(
+    {"arquivo": 500, "hn": 500, "commoncrawl": 500, "ia_items": 100}
+)
+MAX_DAILY_LANE_REQUESTS = 100000
+
+# The model driving the requests, named in the User-Agent as the Archive's
+# bots page asks of an AI agent: printable ASCII without "(", ")" or ";", so
+# it can never break out of the User-Agent comment.
+MAX_AGENT_MODEL_CHARS = 80
+_AGENT_MODEL_FORBIDDEN = frozenset("();")
 
 # Limits on callers of THIS server (not on the archives), per plan: requests
 # per minute and per day, 0 meaning unlimited. They are placeholders for the
@@ -157,7 +179,7 @@ _DERIVED_PATHS = (
     "keys_db_path",
 )
 # Fields that the environment may not set (nested values belong in YAML).
-_YAML_ONLY = frozenset({"plans"})
+_YAML_ONLY = frozenset({"plans", "daily_lane_requests"})
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
 
 
@@ -253,6 +275,15 @@ class Config:
     commoncrawl_per_second: float = 1.0
     enable_delicious: bool = True
 
+    # Requests a day per other service (DAILY_LANE_NAMES); YAML only, merged
+    # over DEFAULT_DAILY_LANE_REQUESTS.
+    daily_lane_requests: dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_DAILY_LANE_REQUESTS)
+    )
+    # The model driving the requests, when an AI agent does ("" when none);
+    # it is added to the User-Agent.
+    agent_model: str = ""
+
     def __post_init__(self) -> None:
         self.archive_root = _as_path(self.archive_root)
         self.models_root = _as_path(self.models_root)
@@ -277,15 +308,25 @@ class Config:
             self.mode = self.mode.strip().lower()
         if isinstance(self.bind_host, str):
             self.bind_host = self.bind_host.strip()
+        if isinstance(self.agent_model, str):
+            self.agent_model = self.agent_model.strip()
         self.plans = _check_plans(self.plans)
+        self.daily_lane_requests = _check_daily_lane_requests(self.daily_lane_requests)
         self._validate()
 
     # ------------------------------------------------------------------ derived
 
     @property
     def user_agent(self) -> str:
-        """``pastsearch/<version> (+<contact>)``, sent with every remote request."""
-        return f"pastsearch/{__version__} (+{self.contact or CONTACT_PLACEHOLDER})"
+        """The User-Agent sent with every remote request.
+
+        ``pastsearch/<version> (+<contact>)``, or, when ``agent_model`` is set,
+        ``pastsearch/<version> (+<contact>; agent model <agent_model>)``.
+        """
+        contact = self.contact or CONTACT_PLACEHOLDER
+        if self.agent_model:
+            return f"pastsearch/{__version__} (+{contact}; agent model {self.agent_model})"
+        return f"pastsearch/{__version__} (+{contact})"
 
     @property
     def db_path(self) -> Path:
@@ -460,7 +501,24 @@ class Config:
         for name in ("require_token", "worker_enabled", "enable_delicious"):
             if not isinstance(getattr(self, name), bool):
                 problems.append(f"{name} must be true or false")
+        problems.extend(_agent_model_problems(self.agent_model))
         return problems
+
+
+def _agent_model_problems(value: object) -> list[str]:
+    """Why ``value`` cannot be ``agent_model`` (empty when it can).
+
+    It must be text of at most ``MAX_AGENT_MODEL_CHARS`` printable ASCII
+    characters without ``(``, ``)`` or ``;``. The value itself is never
+    echoed: it ends up in a header, and a refused one may hold anything.
+    """
+    if not isinstance(value, str):
+        return [f"agent_model must be text, got a {type(value).__name__}"]
+    if len(value) > MAX_AGENT_MODEL_CHARS:
+        return [f"agent_model must be at most {MAX_AGENT_MODEL_CHARS} characters"]
+    if any(not " " <= char <= "~" or char in _AGENT_MODEL_FORBIDDEN for char in value):
+        return ["agent_model must be printable ASCII without '(', ')' or ';'"]
+    return []
 
 
 _IPV4_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
@@ -508,6 +566,40 @@ def _check_plans(value: object) -> dict[str, dict[str, int]]:
     if missing:
         raise ValueError(f"{prefix}: the plan(s) {', '.join(missing)} must be present")
     return plans
+
+
+def _check_daily_lane_requests(value: object) -> dict[str, int]:
+    """``value`` merged over ``DEFAULT_DAILY_LANE_REQUESTS``, as a fresh dict.
+
+    Raises ValueError unless ``value`` is a mapping whose every key is one of
+    ``DAILY_LANE_NAMES`` and whose every value is a whole number (not a bool)
+    from 0 to ``MAX_DAILY_LANE_REQUESTS``. A key left out keeps its default.
+    """
+    prefix = "invalid configuration: daily_lane_requests"
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f"{prefix} must be a mapping of lane name to requests a day, "
+            f"got a {type(value).__name__}"
+        )
+    unknown = sorted(str(key) for key in value if key not in DAILY_LANE_NAMES)
+    if unknown:
+        raise ValueError(
+            f"{prefix}: unknown lane(s) {', '.join(unknown)}; "
+            f"known lanes are: {', '.join(DAILY_LANE_NAMES)}"
+        )
+    merged = dict(DEFAULT_DAILY_LANE_REQUESTS)
+    for name, number in value.items():
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or not 0 <= number <= MAX_DAILY_LANE_REQUESTS
+        ):
+            raise ValueError(
+                f"{prefix}: {name} must be a whole number from 0 to "
+                f"{MAX_DAILY_LANE_REQUESTS} (0 means no requests that day), got {number!r}"
+            )
+        merged[name] = number
+    return merged
 
 
 def _as_path_list(value: object, name: str) -> list[Path]:
@@ -571,6 +663,8 @@ def _field_kinds() -> dict[str, str]:
             kind = "pathlist"
         elif hint == dict[str, dict[str, int]]:
             kind = "plans"
+        elif hint == dict[str, int]:
+            kind = "counts"
         else:  # a new field with a new type must teach _coerce about it
             raise TypeError(f"Config.{item.name}: no coercion for type {hint!r}")
         kinds[item.name] = kind
@@ -689,6 +783,11 @@ def _coerce(kind: str, value: Any, origin: str) -> Any:
             return value  # Config checks names, keys and numbers
         raise ValueError(f"{origin}: expected a mapping of plan name to limits, got {value!r}")
 
+    if kind == "counts":
+        if isinstance(value, Mapping):
+            return dict(value)  # Config checks the names and numbers and merges the defaults
+        raise ValueError(f"{origin}: expected a mapping of name to a whole number, got {value!r}")
+
     raise TypeError(f"{origin}: unknown kind {kind!r}")  # pragma: no cover
 
 
@@ -738,8 +837,9 @@ def load_config(
 
     The secrets ``PASTSEARCH_TOKEN`` and ``PASTSEARCH_LEDGER_KEY`` are not
     settings: they are ignored here without error, and their values never
-    reach the result or an error message. ``PASTSEARCH_PLANS`` raises
-    ``ValueError``, because plans are read from the YAML file only.
+    reach the result or an error message. ``PASTSEARCH_PLANS`` and
+    ``PASTSEARCH_DAILY_LANE_REQUESTS`` raise ``ValueError``, because those
+    mappings are read from the YAML file only.
     """
     environ: Mapping[str, str] = os.environ if env is None else env
     values: dict[str, Any] = {}

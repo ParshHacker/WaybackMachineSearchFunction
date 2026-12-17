@@ -3,7 +3,7 @@
 Everything pastsearch ever fetched ends up here, so that it is searchable
 offline and never fetched twice (brief section 7).
 
-SQLite (``cfg.db_path``, schema version 3)
+SQLite (``cfg.db_path``, schema version 4)
     ``pages`` (one row per distinct payload digest) with an FTS5 index over
     title and text, ``captures`` (other URLs and times at which a stored
     payload was seen), ``links`` (outlinks and blogroll links of each page),
@@ -12,9 +12,12 @@ SQLite (``cfg.db_path``, schema version 3)
     fetches and requests sent to the Archive), ``host_fetches`` (fetch
     attempts per host and UTC day), ``asks`` (the questions callers asked,
     kept ``cfg.asks_retention_days`` days), ``warc_roots`` (folders of WARC
-    and ARC files the operator downloaded, indexed where they lie) and
-    ``meta`` (small JSON values such as the last worker run). A version-2
-    file is migrated in place when it is opened.
+    and ARC files the operator downloaded, indexed where they lie),
+    ``inputs`` (the collections the operator declared, with their licence;
+    ``pages.input_id`` names the one a page came from), ``answers`` (the URLs
+    each answer returned, kept a day, never the question) and ``meta``
+    (small JSON values such as the last worker run). A version-2 or
+    version-3 file is migrated in place when it is opened.
 
 WARC (``cfg.warc_root / <source> / YYYY / MM / DD.warc.gz``)
     One ``response`` record per stored page, each its own gzip member, so a
@@ -46,7 +49,17 @@ External WARC and ARC files (``cfg.external_warc_roots``)
     stores a page row whose ``warc_path`` is ``@<root id>/<relative path>``,
     and ``read_warc_record`` reads the record from that file (WARC or ARC).
 
-This module must never write a question into a WARC file, never write to,
+Inputs and answers (schema 4)
+    ``Store.inputs`` declares a collection (an external WARC root, a
+    Delicious dump) with its source and licence before any page from it is
+    stored; ``add_page`` and ``add_indexed_page`` take ``input_id=`` and
+    refuse an id that is not declared. ``Store.answers`` logs the URLs one
+    answer returned under a random answer id, for ``ANSWER_RETENTION_S``
+    seconds, so a later call (trails) can lead only to URLs that answer
+    gave; it holds no question text and no window.
+
+This module must never write a question into a WARC file, an input or the
+answers log, never write to,
 move or delete a file under an external root, never read outside the WARC root
 or a configured external root through a stored path, and never make a network
 request.
@@ -66,12 +79,14 @@ Concurrency
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
 import operator
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -90,16 +105,20 @@ from warcio.warcwriter import WARCWriter
 
 from pastsearch import __version__
 from pastsearch.config import Config
-from pastsearch.models import Page, date_basis_for
+from pastsearch.models import SOURCES, Page, date_basis_for
 from pastsearch.util import end_of_day, host_of, parse_date, sha1_b32, to_iso, to_ts14, url_key
 
 __all__ = [
+    "ANSWER_RETENTION_S",
     "ARCHIVE_SOURCES",
+    "INPUT_KINDS",
     "LINK_KINDS",
     "QUEUE_STATES",
     "SCHEMA_VERSION",
+    "Answers",
     "Asks",
     "ExternalRootMissing",
+    "Inputs",
     "Store",
     "StoredRecordUnreadable",
     "fts_query",
@@ -111,10 +130,19 @@ log = logging.getLogger("pastsearch")
 QUEUE_STATES: tuple[str, ...] = ("queued", "done", "alive", "failed", "skipped")
 LINK_KINDS: tuple[str, ...] = ("outlink", "blogroll")
 
+# The kinds of input the operator can declare (Store.inputs): a folder of WARC or
+# ARC files indexed in place, and a Delicious dump.
+INPUT_KINDS: tuple[str, ...] = ("warc_root", "delicious")
+
+# How long the answers log keeps the URLs of one answer (Store.answers), in seconds.
+ANSWER_RETENTION_S = 86400
+
 # 2: the captures and host_fetches tables.
 # 3: asks (questions leave pages, captures and WARC headers), ask_id on pages and
 #    captures, budget.wayback_requests, warc_roots (external files indexed in place).
-SCHEMA_VERSION = 3
+# 4: inputs (declared collections and their licences), pages.input_id, answers
+#    (the URLs each answer returned, kept ANSWER_RETENTION_S seconds).
+SCHEMA_VERSION = 4
 
 # Every statement is safe to run again over an existing file (IF NOT EXISTS).
 # A version-2 file already has pages, captures and budget without the newer
@@ -143,7 +171,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         seeded INTEGER DEFAULT 0,
         useful REAL,
         origin_replay_url TEXT,
-        ask_id INTEGER
+        ask_id INTEGER,
+        input_id TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS pages_url_key ON pages(url_key)",
     "CREATE INDEX IF NOT EXISTS pages_host_added ON pages(host, added_at)",
@@ -241,18 +270,43 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         path TEXT NOT NULL UNIQUE,
         added_at TEXT NOT NULL
     )""",
+    # Collections the operator declared (Store.inputs). No question text.
+    """CREATE TABLE IF NOT EXISTS inputs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        licence TEXT NOT NULL,
+        licence_evidence TEXT NOT NULL DEFAULT '',
+        root_id INTEGER,
+        added_at TEXT NOT NULL
+    )""",
+    # The URLs each answer returned (Store.answers), kept ANSWER_RETENTION_S
+    # seconds. No question text and no window. The rowid keeps the put order.
+    """CREATE TABLE IF NOT EXISTS answers (
+        answer_id TEXT NOT NULL,
+        url_key TEXT NOT NULL,
+        url TEXT NOT NULL,
+        hit_id TEXT,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (answer_id, url_key)
+    )""",
+    "CREATE INDEX IF NOT EXISTS answers_created ON answers(created_at)",
 )
 
-# Columns a version-2 file lacks: (table, column, declaration).
+# Columns an older file lacks: (table, column, declaration). Version 2 lacks all
+# of them, version 3 only input_id; they are added in this order, so a migrated
+# file and a new one have the same columns in the same order.
 _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("pages", "ask_id", "INTEGER"),
     ("captures", "ask_id", "INTEGER"),
     ("budget", "wayback_requests", "INTEGER NOT NULL DEFAULT 0"),
+    ("pages", "input_id", "TEXT"),
 )
 
 _LATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS pages_ask ON pages(ask_id)",
     "CREATE INDEX IF NOT EXISTS captures_ask ON captures(ask_id)",
+    "CREATE INDEX IF NOT EXISTS pages_input ON pages(input_id)",
 )
 
 # Columns of a page row that become a Page.
@@ -303,6 +357,11 @@ _MAX_TOOL_CHARS = 200
 _SNIPPET_TOKENS = 32
 _SNIPPET_FALLBACK_CHARS = 240
 _CHUNK = 500  # ids per "IN (...)" list, well below SQLite's variable limit
+_INPUT_ID_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}")
+_MAX_LICENCE_CHARS = 200
+_MAX_LICENCE_EVIDENCE_CHARS = 500
+_ANSWER_ID_RE = re.compile(r"a[a-z2-7]{26}")
+_INPUT_FIELDS = ("kind", "source_id", "licence", "licence_evidence", "root_id")
 
 
 class ExternalRootMissing(FileNotFoundError):
@@ -841,6 +900,333 @@ class Asks:
         return self._store._kept_window()
 
 
+# -------------------------------------------------------------------- inputs
+
+
+def _input_id(value: object) -> str:
+    """A declared input id (``^[a-z0-9][a-z0-9_.-]{0,63}$``); else ValueError."""
+    if not isinstance(value, str) or _INPUT_ID_RE.fullmatch(value) is None:
+        raise ValueError(
+            "an input id must be 1 to 64 characters of a-z, 0-9, '_', '.' and '-', "
+            f"starting with a letter or digit; got {value!r}"
+        )
+    return value
+
+
+def _input_text(value: object, what: str, limit: int, *, required: bool) -> str:
+    """One line of text for an input field, trimmed; ValueError if empty (when required) or too long."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be text, got {type(value).__name__}")
+    if _CONTROL_RE.search(value):
+        raise ValueError(f"{what} must be one line of text without control characters")
+    text = value.strip()
+    if required and not text:
+        raise ValueError(f"{what} must not be empty")
+    if len(text) > limit:
+        raise ValueError(f"{what} must be at most {limit} characters, got {len(text)}")
+    return text
+
+
+def _input_dict(row: sqlite3.Row) -> dict[str, Any]:
+    root = row["root_id"]
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "source_id": row["source_id"],
+        "licence": row["licence"],
+        "licence_evidence": row["licence_evidence"],
+        "root_id": None if root is None else int(root),
+        "added_at": row["added_at"],
+    }
+
+
+class Inputs:
+    """The collections the operator declared, each with its source and licence (schema 4).
+
+    Reached as ``Store.inputs``. A collection (a folder of WARC or ARC files
+    indexed in place, a Delicious dump) is declared once, under an id the
+    operator chooses, before any page from it is stored; ``add_page`` and
+    ``add_indexed_page`` take ``input_id=`` and refuse an id that is not
+    declared, so every bulk-ingested row names the collection and licence it
+    came from. Declarations are never changed: registering the same id with
+    another value is refused. No question text is stored here.
+    """
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def register(
+        self,
+        input_id: str,
+        *,
+        kind: str,
+        source_id: str,
+        licence: str,
+        licence_evidence: str = "",
+        root_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Declare an input; returns ``get(input_id)``.
+
+        Idempotent: registering an id again with every field equal to the
+        stored row changes nothing (``added_at`` stays the first one).
+        ``licence`` and ``licence_evidence`` are trimmed one-line text.
+
+        Raises ``ValueError`` (and writes nothing) for: an id that does not
+        match ``^[a-z0-9][a-z0-9_.-]{0,63}$``; a ``kind`` not in
+        ``INPUT_KINDS``; a ``source_id`` not in ``models.SOURCES``; a licence
+        that is not text, is empty, holds a control character or is over 200
+        characters; ``licence_evidence`` likewise over 500 characters;
+        ``root_id`` missing for ``"warc_root"``, given for another kind, not a
+        whole number or not a root registered with ``register_warc_root``; an
+        id already registered with any different field (the message names the
+        field, never its values).
+        """
+        ident = _input_id(input_id)
+        if not isinstance(kind, str) or kind not in INPUT_KINDS:
+            raise ValueError(f"kind must be one of {INPUT_KINDS}, got {kind!r}")
+        if not isinstance(source_id, str) or source_id not in SOURCES:
+            raise ValueError(f"source_id must be one of {SOURCES}, got {source_id!r}")
+        text = _input_text(licence, "licence", _MAX_LICENCE_CHARS, required=True)
+        evidence = _input_text(
+            licence_evidence, "licence_evidence", _MAX_LICENCE_EVIDENCE_CHARS, required=False
+        )
+        root: int | None = None
+        if kind == "warc_root":
+            if root_id is None:
+                raise ValueError("an input of kind 'warc_root' needs the root_id of its folder")
+            root = _whole_number(root_id, "root_id")
+        elif root_id is not None:
+            raise ValueError(f"root_id is only for an input of kind 'warc_root', not {kind!r}")
+        wanted = {
+            "kind": kind,
+            "source_id": source_id,
+            "licence": text,
+            "licence_evidence": evidence,
+            "root_id": root,
+        }
+        store = self._store
+        with store._tx() as conn:
+            if root is not None and (
+                conn.execute("SELECT 1 FROM warc_roots WHERE id = ?", (root,)).fetchone() is None
+            ):
+                raise ValueError(f"root_id {root} is not a registered external WARC root")
+            row = conn.execute("SELECT * FROM inputs WHERE id = ?", (ident,)).fetchone()
+            if row is not None:
+                stored = _input_dict(row)
+                for name in _INPUT_FIELDS:
+                    if stored[name] != wanted[name]:
+                        raise ValueError(
+                            f"input {ident!r} is already registered with a different {name}"
+                        )
+            else:
+                conn.execute(
+                    "INSERT INTO inputs(id, kind, source_id, licence, licence_evidence, root_id, "
+                    "added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (ident, kind, source_id, text, evidence, root, to_iso(store._now())),
+                )
+        found = self.get(ident)
+        assert found is not None
+        return found
+
+    def get(self, input_id: str) -> dict[str, Any] | None:
+        """The declared input: ``dict(id, kind, source_id, licence, licence_evidence, root_id,
+        added_at)``, or None when no input has that id. An id that is not text raises ``ValueError``.
+        """
+        if not isinstance(input_id, str):
+            raise ValueError(f"an input id must be text, got {type(input_id).__name__}")
+        rows = self._store._query("SELECT * FROM inputs WHERE id = ?", (input_id,))
+        return _input_dict(rows[0]) if rows else None
+
+    def list(self) -> list[dict[str, Any]]:
+        """Every declared input (as ``get`` gives it), ordered by id."""
+        return [_input_dict(row) for row in self._store._query("SELECT * FROM inputs ORDER BY id")]
+
+
+# ------------------------------------------------------------------- answers
+
+
+def _new_answer_id() -> str:
+    """``"a"`` and 26 lower-case base32 characters from 16 random bytes."""
+    return "a" + base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=").lower()
+
+
+class Answers:
+    """The URLs each answer returned, kept ``ANSWER_RETENTION_S`` seconds (schema 4).
+
+    Reached as ``Store.answers``. A tool that answers logs the URLs it
+    returned (``put``) and hands the caller the answer id; a later call that
+    leads on from that answer (trails) may lead only to URLs the answer
+    itself returned (``has``). The log never holds question text or the
+    window, and an answer older than the retention is forgotten: readers
+    never return it, and ``put`` deletes it. A row stamped more than a
+    minute in the future (the clock was stepped back since) counts as
+    expired. Times come from the store clock.
+    """
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def put(self, urls: Iterable[str], hit_ids: Iterable[str | None] | None = None) -> str:
+        """Log the URLs one answer returned; returns a new answer id.
+
+        The id is ``"a"`` and 26 lower-case base32 characters made from
+        ``secrets.token_bytes(16)`` (``^a[a-z2-7]{26}$``), never one already
+        in the log. URLs are matched by ``util.url_key``; a URL whose key is
+        already in this answer is skipped (the first one wins, with its hit
+        id). ``hit_ids``, when given, runs parallel to ``urls`` (each a
+        string or None). Rows older than the retention are purged first. An
+        empty list is allowed and still gives an id.
+
+        Raises ``ValueError`` (and logs nothing) when ``urls`` or ``hit_ids``
+        is a single string or not iterable, a URL is not text or has no host,
+        a hit id is not text or None, or the two lengths differ.
+        """
+        if isinstance(urls, str | bytes) or not isinstance(urls, Iterable):
+            raise ValueError("urls must be an iterable of URLs, not a single string")
+        url_list = list(urls)
+        if hit_ids is None:
+            id_list: list[str | None] = [None] * len(url_list)
+        else:
+            if isinstance(hit_ids, str | bytes) or not isinstance(hit_ids, Iterable):
+                raise ValueError("hit_ids must be an iterable of hit ids, not a single string")
+            id_list = list(hit_ids)
+            if len(id_list) != len(url_list):
+                raise ValueError(
+                    f"hit_ids must run parallel to urls: {len(id_list)} ids for "
+                    f"{len(url_list)} URLs"
+                )
+        rows: list[tuple[str, str, str | None]] = []
+        seen: set[str] = set()
+        for url, hit_id in zip(url_list, id_list, strict=True):
+            if not isinstance(url, str) or not url.strip():
+                raise ValueError("each URL of an answer must be non-empty text")
+            if hit_id is not None and not isinstance(hit_id, str):
+                raise ValueError(f"a hit id must be text or None, got {type(hit_id).__name__}")
+            key = url_key(url)
+            if not key:
+                raise ValueError(f"not a URL with a host: {url!r}")
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((key, url.strip(), hit_id))
+        store = self._store
+        with store._lock:
+            self.purge()
+            created = float(store._clock())
+            with store._tx() as conn:
+                answer_id = _new_answer_id()
+                while conn.execute(
+                    "SELECT 1 FROM answers WHERE answer_id = ? LIMIT 1", (answer_id,)
+                ).fetchone():
+                    answer_id = _new_answer_id()  # pragma: no cover - 2**-128 odds
+                conn.executemany(
+                    "INSERT OR IGNORE INTO answers(answer_id, url_key, url, hit_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(answer_id, key, url, hit_id, created) for key, url, hit_id in rows],
+                )
+        return answer_id
+
+    def has(self, answer_id: str, url: str) -> bool:
+        """True when ``url`` (by ``url_key``) is in that answer and the answer is younger than
+        the retention. A malformed or unknown id, an expired answer, or a ``url`` that is not
+        text gives False, never an exception.
+        """
+        if not _is_answer_id(answer_id) or not isinstance(url, str):
+            return False
+        key = url_key(url)
+        if not key:
+            return False
+        low, high = self._kept()
+        rows = self._store._query(
+            "SELECT 1 FROM answers WHERE answer_id = ? AND url_key = ? "
+            "AND created_at > ? AND created_at <= ?",
+            (answer_id, key, low, high),
+        )
+        return bool(rows)
+
+    def urls(self, answer_id: str) -> list[str]:
+        """The URLs of that answer in ``put`` order; [] when the id is malformed, unknown or expired."""
+        if not _is_answer_id(answer_id):
+            return []
+        low, high = self._kept()
+        rows = self._store._query(
+            "SELECT url FROM answers WHERE answer_id = ? AND created_at > ? AND created_at <= ? "
+            "ORDER BY rowid",
+            (answer_id, low, high),
+        )
+        return [str(row["url"]) for row in rows]
+
+    def url_of(self, answer_id: str, hit_id: str) -> str | None:
+        """The URL logged with ``hit_id`` in that answer; None when there is none (or it expired)."""
+        if not _is_answer_id(answer_id) or not isinstance(hit_id, str) or not hit_id:
+            return None
+        low, high = self._kept()
+        rows = self._store._query(
+            "SELECT url FROM answers WHERE answer_id = ? AND hit_id = ? "
+            "AND created_at > ? AND created_at <= ? ORDER BY rowid LIMIT 1",
+            (answer_id, hit_id, low, high),
+        )
+        return str(rows[0]["url"]) if rows else None
+
+    def hit_id_of(self, answer_id: str, url: str) -> str | None:
+        """The hit id logged with ``url`` (matched by ``url_key``) in that answer.
+
+        The inverse of ``url_of``, for trails. None when the id is malformed,
+        unknown or expired, when ``url`` is not text or has no host, when the
+        answer did not return it, or when it was logged without a hit id
+        (a dead page's archived copy). Never raises.
+        """
+        if not _is_answer_id(answer_id) or not isinstance(url, str):
+            return None
+        key = url_key(url)
+        if not key:
+            return None
+        low, high = self._kept()
+        rows = self._store._query(
+            "SELECT hit_id FROM answers WHERE answer_id = ? AND url_key = ? "
+            "AND created_at > ? AND created_at <= ?",
+            (answer_id, key, low, high),
+        )
+        if not rows or rows[0]["hit_id"] is None:
+            return None
+        return str(rows[0]["hit_id"])
+
+    def purge(self, older_than_s: float = ANSWER_RETENTION_S) -> int:
+        """Delete answer rows at least ``older_than_s`` seconds old; returns how many.
+
+        Rows stamped more than a minute in the future go too (after the clock
+        steps back they would outlive the retention). ``older_than_s`` 0
+        deletes every row. A negative, non-finite or non-numeric value raises
+        ``ValueError``.
+        """
+        seconds: object = older_than_s
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+            raise ValueError(f"older_than_s must be a number, got {seconds!r}")
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError(f"older_than_s must be a finite number >= 0, got {seconds!r}")
+        store = self._store
+        with store._lock:
+            now = float(store._clock())
+            with store._tx() as conn:
+                if seconds == 0:
+                    cursor = conn.execute("DELETE FROM answers")
+                else:
+                    cursor = conn.execute(
+                        "DELETE FROM answers WHERE created_at <= ? OR created_at > ?",
+                        (now - float(seconds), now + _CACHE_CLOCK_SKEW),
+                    )
+                return max(0, int(cursor.rowcount))
+
+    def _kept(self) -> tuple[float, float]:
+        """``(after, until)``: rows stamped in ``after < created_at <= until`` are not expired."""
+        now = float(self._store._clock())
+        return now - float(ANSWER_RETENTION_S), now + _CACHE_CLOCK_SKEW
+
+
+def _is_answer_id(value: object) -> bool:
+    return isinstance(value, str) and _ANSWER_ID_RE.fullmatch(value) is not None
+
+
 # --------------------------------------------------------------------- store
 
 
@@ -853,10 +1239,15 @@ class Store:
 
     Opening a store creates or migrates the schema (a version-2 file is
     upgraded in place: question text moves from pages and sightings to
-    ``asks``) and then purges asks older than the retention (again at least
-    hourly while it stays open, see ``Asks.purge``). A file written by
-    a newer pastsearch (a higher schema version) raises ``RuntimeError``.
-    External WARC roots are not looked at when the store opens.
+    ``asks``; a version-3 file gains ``inputs``, ``answers`` and
+    ``pages.input_id``) and then purges asks older than the retention (again
+    at least hourly while it stays open, see ``Asks.purge``) and expired
+    answers. A file written by a newer pastsearch (a higher schema version)
+    raises ``RuntimeError``. External WARC roots are not looked at when the
+    store opens.
+
+    ``asks``, ``inputs`` and ``answers`` are the ``Asks``, ``Inputs`` and
+    ``Answers`` of this store.
     """
 
     def __init__(self, cfg: Config, *, clock: Callable[[], float] = time.time) -> None:
@@ -872,6 +1263,8 @@ class Store:
         )
         self._conn.row_factory = sqlite3.Row
         self.asks = Asks(self)
+        self.inputs = Inputs(self)
+        self.answers = Answers(self)
         self._asks_purged_at: float | None = None  # store clock of the last retention purge
         try:
             with self._lock:
@@ -883,6 +1276,7 @@ class Store:
                 self._conn.execute("PRAGMA secure_delete=ON")
                 self._migrate()
             self.asks.purge()
+            self.answers.purge()
         except BaseException:
             self.close()
             raise
@@ -1123,6 +1517,27 @@ class Store:
         that time; otherwise, or when it is unreadable, the newest. Pages
         without a capture time come last.
         """
+        found = self._find_capture(url, capture_ts)
+        return None if found is None else self._page(found[0], sighting=found[1])
+
+    def find_capture_id(self, url: str, capture_ts: object = None) -> tuple[int, Page] | None:
+        """``find_capture``, with the row id that ``get_text(id)`` reads: ``(page id, Page)``.
+
+        The Page is exactly the one ``find_capture`` returns. For a sighting
+        (the same bytes seen at another URL or time) the id is that of the
+        page row holding the bytes, so its text and WARC record are reached
+        the same way. None when no capture of ``url`` is stored.
+        """
+        found = self._find_capture(url, capture_ts)
+        if found is None:
+            return None
+        row, seen = found
+        return int(row["id"]), self._page(row, sighting=seen)
+
+    def _find_capture(
+        self, url: str, capture_ts: object
+    ) -> tuple[sqlite3.Row, _Sighting | None] | None:
+        """The page row and sighting (None: the row's own capture) ``find_capture`` picks."""
         key = url_key(url)
         if not key:
             return None
@@ -1159,7 +1574,7 @@ class Store:
                 return (1 if at else 0), (at or ""), item[1] is None, int(item[0]["id"])
 
             row, seen, _ = max(candidates, key=recency)
-        return self._page(row, sighting=seen)
+        return row, seen
 
     def add_page(
         self,
@@ -1175,6 +1590,7 @@ class Store:
         depth: int = 0,
         useful: float | None = None,
         ask_id: int | None = None,
+        input_id: str | None = None,
     ) -> tuple[int, bool]:
         """Store a page; returns ``(page id, created)``.
 
@@ -1207,6 +1623,13 @@ class Store:
         as a new ask (when the retention allows) and linked; a caller that
         stores several pages for one question should record it once and pass
         ``ask_id``. A page row keeps the first ask it was linked to.
+
+        ``input_id`` names the declared input (``inputs.register``) the page
+        came from; an id that is not registered (or not text) raises
+        ``ValueError`` before anything is written. A new row stores it; a call
+        that only records a sighting of a stored payload keeps the existing
+        row's ``input_id``, and a completed text-only row keeps its own if it
+        had one.
         """
         return self._put_page(
             page,
@@ -1221,6 +1644,7 @@ class Store:
             ask_id=ask_id,
             depth=depth,
             useful=useful,
+            input_id=input_id,
         )
 
     def add_indexed_page(
@@ -1234,6 +1658,7 @@ class Store:
         outlinks: Iterable[str] = (),
         blogroll: Iterable[str] = (),
         depth: int = 0,
+        input_id: str | None = None,
     ) -> tuple[int, bool]:
         """Store a page whose record lies in an external WARC or ARC file; ``(page id, created)``.
 
@@ -1249,7 +1674,9 @@ class Store:
         below it (no ``..``, no absolute path, no drive); ``offset`` must be a
         whole number >= 0; and ``page.capture_ts`` must be readable, because a
         record in such a file always carries its capture time and "now" would
-        be a false one. Anything else raises ``ValueError``.
+        be a false one. ``input_id`` follows the rules of ``add_page``: it
+        must be a registered input, and a sighting keeps the existing row's.
+        Anything else raises ``ValueError``, and nothing is written.
         """
         root = _whole_number(root_id, "root_id")
         rel = _safe_rel(rel_path, "rel_path")
@@ -1274,6 +1701,7 @@ class Store:
             ask_id=None,
             depth=depth,
             useful=None,
+            input_id=input_id,
         )
 
     def _put_page(
@@ -1291,8 +1719,11 @@ class Store:
         ask_id: int | None,
         depth: int,
         useful: float | None,
+        input_id: str | None,
     ) -> tuple[int, bool]:
         """The one write path of ``add_page`` and ``add_indexed_page`` (see those)."""
+        if input_id is not None and not isinstance(input_id, str):
+            raise ValueError(f"input_id must be text or None, got {type(input_id).__name__}")
         if question is not None or ask_id is not None:
             self._keep_asks_fresh()  # an expired ask is never linked
         now = self._now()
@@ -1333,6 +1764,14 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             appended: _Append | None = None
             try:
+                if input_id is not None and (
+                    conn.execute("SELECT 1 FROM inputs WHERE id = ?", (input_id,)).fetchone()
+                    is None
+                ):
+                    raise ValueError(
+                        f"input {input_id!r} is not declared; register it with "
+                        "store.inputs.register first"
+                    )
                 if external is not None:
                     self._root_folder(conn, external.root_id)  # known and still configured
                 ask = self._link_ask(conn, asked, wanted_ask, now)
@@ -1393,8 +1832,9 @@ class Store:
                             "title = coalesce(?, title), text = ?, capture_ts = ?, dateline = ?, "
                             "date_basis = ?, digest = ?, source = ?, warc_path = ?, "
                             "warc_offset = ?, ask_id = coalesce(ask_id, ?), "
-                            "origin_replay_url = coalesce(?, origin_replay_url) WHERE id = ?",
-                            (*values, ask, page.replay_url, page_id),
+                            "origin_replay_url = coalesce(?, origin_replay_url), "
+                            "input_id = coalesce(input_id, ?) WHERE id = ?",
+                            (*values, ask, page.replay_url, input_id, page_id),
                         )
                         # The text-only row's own address and time stay on record.
                         self._record_sighting(
@@ -1406,9 +1846,18 @@ class Store:
                         cursor = conn.execute(
                             "INSERT INTO pages(url, url_key, host, title, text, capture_ts, "
                             "dateline, date_basis, digest, source, warc_path, warc_offset, "
-                            "added_at, depth, seeded, useful, origin_replay_url, ask_id) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-                            (*values, added_at, depth_value, useful_value, page.replay_url, ask),
+                            "added_at, depth, seeded, useful, origin_replay_url, ask_id, "
+                            "input_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                            (
+                                *values,
+                                added_at,
+                                depth_value,
+                                useful_value,
+                                page.replay_url,
+                                ask,
+                                input_id,
+                            ),
                         )
                         page_id = int(cursor.lastrowid or 0)
                     self._insert_links(conn, page_id, outlinks, "outlink")
@@ -1767,6 +2216,66 @@ class Store:
         rows = self._query("SELECT text FROM pages WHERE id = ?", (page_id,))
         return (rows[0]["text"] or "") if rows else ""
 
+    def page_info(self, page_id: int) -> dict[str, Any] | None:
+        """What is on record about one page row, or None when there is no such row.
+
+        ``dict(id, url, capture_ts, dateline, source, digest, added_at,
+        input_id, has_record)``: the row's own URL and capture (not a
+        sighting's), the time the row was stored (``added_at``, which
+        ``ExclusionLedger.needs_recheck`` reads), the declared input it came
+        from (None when none), and whether its bytes are in a WARC or ARC
+        record (``has_record``). Never the text and never a question. A
+        ``page_id`` that is not a whole number raises ``ValueError``.
+        """
+        wanted = _whole_number(page_id, "page_id")
+        rows = self._query(
+            "SELECT id, url, capture_ts, dateline, source, digest, added_at, input_id, warc_path "
+            "FROM pages WHERE id = ?",
+            (wanted,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "id": int(row["id"]),
+            "url": row["url"],
+            "capture_ts": row["capture_ts"],
+            "dateline": row["dateline"],
+            "source": row["source"],
+            "digest": row["digest"],
+            "added_at": row["added_at"],
+            "input_id": row["input_id"],
+            "has_record": row["warc_path"] is not None,
+        }
+
+    def held_captures(self, url: str, source: str = "wayback") -> list[dict[str, str]]:
+        """Every stored capture of ``url`` (by ``url_key``) that came from ``source``, oldest first.
+
+        Page rows and sightings both count: ``[{"url": ..., "capture_ts": iso}]``
+        with each one's own stored URL and capture time, once per distinct
+        pair. A capture with no capture time is left out (there is no time to
+        hold). This is the shape ``ExclusionLedger.observe_cdx(held=)`` reads.
+        A ``url`` with no host gives []; a ``url`` that is not text or a
+        ``source`` not in ``models.SOURCES`` raises ``ValueError``.
+        """
+        if not isinstance(url, str):
+            raise ValueError(f"url must be text, got {type(url).__name__}")
+        if not isinstance(source, str) or source not in SOURCES:
+            raise ValueError(f"source must be one of {SOURCES}, got {source!r}")
+        key = url_key(url)
+        if not key:
+            return []
+        rows = self._query(
+            "SELECT url, capture_ts FROM pages "
+            "WHERE url_key = ? AND source = ? AND capture_ts IS NOT NULL "
+            "UNION "
+            "SELECT url, capture_ts FROM captures "
+            "WHERE url_key = ? AND source = ? AND capture_ts IS NOT NULL "
+            "ORDER BY capture_ts, url",
+            (key, source, key, source),
+        )
+        return [{"url": str(row["url"]), "capture_ts": str(row["capture_ts"])} for row in rows]
+
     def purge(self, match: Callable[[str, str | None], bool]) -> dict[str, int]:
         """Delete every stored row ``match(url, capture_ts)`` is true for; returns the counts.
 
@@ -1785,7 +2294,9 @@ class Store:
         capture yet, and cached remote answers (``cache_get``) whose key or
         JSON holds an ``http(s)://`` address that matches, also asked with
         None (a cached answer is cheap to fetch again; a missed one would keep
-        serving the excluded address).
+        serving the excluded address), and rows of the answers log
+        (``answers``) whose URL matches, asked with None too, so a trail can
+        never lead back to it. Answers rows are not counted in the report.
 
         Returns ``dict(pages, captures, links, warc_records_orphaned, queue,
         cache_rows)``. The WARC bytes are not removed: each record stays in
@@ -1868,6 +2379,17 @@ class Store:
                     counts[name] += conn.execute(
                         f"DELETE FROM {table} WHERE {column} IN ({marks})", chunk
                     ).rowcount
+            # The answers log only names URLs; its rows are deleted but not reported,
+            # because the report's keys are fixed.
+            answered = [
+                int(row["rowid"])
+                for row in conn.execute("SELECT rowid, url FROM answers ORDER BY rowid").fetchall()
+                if match(row["url"], None)
+            ]
+            for start in range(0, len(answered), _CHUNK):
+                chunk = answered[start : start + _CHUNK]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM answers WHERE rowid IN ({marks})", chunk)
         if any(counts.values()):
             self._truncate_wal()
         return counts
@@ -1888,6 +2410,22 @@ class Store:
         reports). Both ends are inclusive and a date-only ``date_to`` covers the
         whole day. With a window, pages with no date are left out; an
         unreadable bound matches nothing. Any query text is safe (see ``fts_query``).
+        """
+        return [page for _, page in self.search_fts_ids(query, limit, date_from, date_to)]
+
+    def search_fts_ids(
+        self,
+        query: str,
+        limit: int = 30,
+        date_from: object = None,
+        date_to: object = None,
+    ) -> list[tuple[int, Page]]:
+        """``search_fts``, with each Page's row id: ``[(page id, Page)]``.
+
+        The same order, the same Page values and the same errors as
+        ``search_fts``; the id is the one ``get_text``, ``page_info`` and
+        ``links_for`` read (for a Page that reports an earlier sighting, the
+        id of the row holding the bytes).
         """
         match = fts_query(query)
         if not match or limit <= 0:
@@ -1914,17 +2452,16 @@ class Store:
         params.append(min(int(limit), 1000))
         rows = self._query(sql, params)
         sightings = self._sightings(int(row["id"]) for row in rows)
-        out: list[Page] = []
+        out: list[tuple[int, Page]] = []
         for row in rows:
             snippet = (row["snip"] or "").strip() or (row["head"] or "").strip() or None
-            out.append(
-                self._page(
-                    row,
-                    snippet=snippet,
-                    relevance=-float(row["score"]),
-                    sighting=_earliest(row, sightings.get(int(row["id"]), [])),
-                )
+            page = self._page(
+                row,
+                snippet=snippet,
+                relevance=-float(row["score"]),
+                sighting=_earliest(row, sightings.get(int(row["id"]), [])),
             )
+            out.append((int(row["id"]), page))
         return out
 
     def links_for(self, page_id: int, kind: str | None = None) -> list[str]:

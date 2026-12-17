@@ -473,3 +473,45 @@ def test_a_warc_file_with_a_colon_in_its_name_is_indexed_on_posix(
     ext_store.add_indexed_page(page(CC_URL, "2009-05-21T09:30:00Z"), "An okapi.",
                                root_id=root_id, rel_path=rel, offset=offsets[0])  # fmt: skip
     assert ext_store.read_warc_record(f"@{root_id}/{rel}", offsets[0])["body"] == CC_HTML
+
+
+# ------------------------------------------------------------ declared inputs (schema 4)
+
+
+def test_indexed_pages_name_their_declared_input(ext_store: Store, bulk: Path) -> None:
+    offsets = write_warc(bulk / "a.warc.gz", [(CC_URL, "2009-05-21T09:30:00Z", CC_HTML)])
+    root_id = ext_store.register_warc_root(bulk)
+    digest = sha1_b32(CC_HTML)
+
+    def index(url: str, when: str, input_id: object, offset: int = offsets[0]) -> tuple[int, bool]:
+        return ext_store.add_indexed_page(
+            page(url, when, digest=digest), "An okapi at the zoo today.",
+            root_id=root_id, rel_path="a.warc.gz", offset=offset, input_id=input_id,  # type: ignore[arg-type]
+        )  # fmt: skip
+
+    # An input that was never declared is refused before anything is written.
+    for bad in ("cc-undeclared", 3):
+        with pytest.raises(ValueError, match="input"):
+            index(CC_URL, "2009-05-21T09:30:00Z", bad)
+    assert ext_store.stats()["pages"] == 0 and ext_store.stats()["external_pages"] == 0
+
+    declared = ext_store.inputs.register(
+        "cc-2009", kind="warc_root", source_id="commoncrawl", licence="unknown", root_id=root_id
+    )
+    assert declared["root_id"] == root_id
+    page_id, created = index(CC_URL, "2009-05-21T09:30:00Z", "cc-2009")
+    assert created
+    info = ext_store.page_info(page_id)
+    assert info is not None and info["input_id"] == "cc-2009" and info["has_record"] is True
+
+    # The same bytes in another declared collection: a sighting, and the row keeps its input.
+    ext_store.inputs.register(
+        "geo-mirror", kind="warc_root", source_id="bulk", licence="unknown", root_id=root_id
+    )
+    again = index("http://mirror.example.net/okapi.html", "2009-05-01T00:00:00Z", "geo-mirror", 77)
+    assert again == (page_id, False)
+    info = ext_store.page_info(page_id)
+    assert info is not None and info["input_id"] == "cc-2009"
+    assert ext_store.held_captures("http://mirror.example.net/okapi.html", "bulk") == [
+        {"url": "http://mirror.example.net/okapi.html", "capture_ts": "2009-05-01T00:00:00Z"}
+    ]

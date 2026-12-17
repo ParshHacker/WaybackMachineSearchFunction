@@ -1,4 +1,11 @@
-"""Project-wide guards: the deployment target is Python 3.12, wherever the tests run."""
+"""Project-wide guards.
+
+The deployment target is Python 3.12, wherever the tests run. Every request to
+an outside service goes through the one ``pastsearch.net.Net`` that ``App``
+builds: no module but net.py passes ``uncapped``, builds a second ``Net`` or
+brings in a second HTTP stack. Each guard scans ``pastsearch/**/*.py`` and is
+shown to fail on a planted file.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -18,7 +26,7 @@ import pytest
 import pastsearch
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = sorted((ROOT / "pastsearch").glob("*.py")) + sorted((ROOT / "tests").rglob("*.py"))
+SOURCES = sorted((ROOT / "pastsearch").rglob("*.py")) + sorted((ROOT / "tests").rglob("*.py"))
 
 
 @pytest.mark.parametrize("path", SOURCES, ids=lambda p: p.relative_to(ROOT).as_posix())
@@ -58,11 +66,24 @@ def test_no_file_uses_syntax_newer_than_python_312() -> None:
     assert _py312_syntax_errors(ROOT / "pastsearch", ROOT / "tests") == []
 
 
-@pytest.mark.parametrize(
-    "module", sorted(p.stem for p in (ROOT / "pastsearch").glob("*.py") if p.stem != "__init__")
-)
+def _module_name(path: Path) -> str:
+    """``pastsearch/lanes/local.py`` -> ``pastsearch.lanes.local``; a package's ``__init__`` -> its name."""
+    parts = path.relative_to(ROOT).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+MODULES = sorted(_module_name(path) for path in (ROOT / "pastsearch").rglob("*.py"))
+
+
+def test_the_module_list_covers_subpackages() -> None:
+    assert _module_name(ROOT / "pastsearch" / "__init__.py") == "pastsearch"
+    assert _module_name(ROOT / "pastsearch" / "lanes" / "local.py") == "pastsearch.lanes.local"
+    assert "pastsearch.net" in MODULES and "pastsearch" in MODULES
+
+
+@pytest.mark.parametrize("module", MODULES)
 def test_every_module_imports(module: str) -> None:
-    importlib.import_module(f"pastsearch.{module}")
+    importlib.import_module(module)
 
 
 def test_pyproject_targets_python_312_and_reads_the_package_version() -> None:
@@ -142,7 +163,7 @@ _DISTRIBUTION_OF = {"yaml": "pyyaml"}
 
 def _third_party_imports() -> set[str]:
     names: set[str] = set()
-    for path in sorted((ROOT / "pastsearch").glob("*.py")):
+    for path in sorted((ROOT / "pastsearch").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -164,3 +185,215 @@ def test_every_third_party_import_is_a_declared_dependency() -> None:
     imported = {_DISTRIBUTION_OF.get(name, name).lower() for name in _third_party_imports()}
     assert {"lxml", "idna", "httpx"} <= imported
     assert imported - declared == set()
+
+
+def test_the_wayback_package_is_not_a_dependency() -> None:
+    # BUILD2_NOTES decision 1: the EDGI ``wayback`` package sends through
+    # ``requests``, outside Net; pastsearch talks to the Archive itself.
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = {
+        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
+        for requirement in project["project"]["dependencies"]
+    }
+    assert "wayback" not in declared
+    assert "requests" not in declared
+
+
+# ------------------------------------------------- one Net, one HTTP stack
+
+NET_MODULE = "pastsearch/net.py"
+NET_BUILDERS = frozenset({"pastsearch/net.py", "pastsearch/app.py"})
+HTTPX_ALLOWED = frozenset({"pastsearch/net.py", "pastsearch/app.py", "pastsearch/ai/llm.py"})
+SECOND_STACKS = ("requests", "urllib.request", "http.client", "urllib3", "aiohttp", "wayback")
+
+
+def _package_trees(root: Path) -> Iterator[tuple[str, ast.Module]]:
+    """(path relative to ``root`` as posix text, parsed module) for ``root/pastsearch/**/*.py``."""
+    for path in sorted((root / "pastsearch").rglob("*.py")):
+        yield path.relative_to(root).as_posix(), ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _uncapped_uses(root: Path) -> list[str]:
+    """Each place outside net.py that passes ``uncapped``: a keyword (any value) or the text."""
+    found: list[str] = []
+    for name, tree in _package_trees(root):
+        if name == NET_MODULE:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "uncapped":
+                found.append(f"{name}:{node.lineno}: uncapped= keyword")
+            elif isinstance(node, ast.Constant) and node.value == "uncapped":
+                found.append(f"{name}:{node.lineno}: the text 'uncapped'")
+    return found
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _imports(tree: ast.Module) -> Iterator[tuple[ast.stmt, tuple[str, ...], bool]]:
+    """(node, dotted names it brings in, whether it sits under ``if TYPE_CHECKING:``).
+
+    ``from urllib import request`` brings in ``urllib`` and ``urllib.request``;
+    relative imports (inside pastsearch) are left out.
+    """
+
+    def visit(node: ast.AST, typing_only: bool) -> Iterator[tuple[ast.stmt, tuple[str, ...], bool]]:
+        if isinstance(node, ast.Import):
+            yield node, tuple(alias.name for alias in node.names), typing_only
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = (node.module, *(f"{node.module}.{alias.name}" for alias in node.names))
+            yield node, names, typing_only
+        elif isinstance(node, ast.If) and _is_type_checking(node.test):
+            for child in node.body:
+                yield from visit(child, True)
+            for child in node.orelse:
+                yield from visit(child, typing_only)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child, typing_only)
+
+    yield from visit(tree, False)
+
+
+def _brings_in(names: tuple[str, ...], package: str) -> bool:
+    return any(name == package or name.startswith(package + ".") for name in names)
+
+
+def _second_http_stacks(root: Path) -> list[str]:
+    """Each import of another HTTP client, and each ``httpx`` import outside the allow-list."""
+    found: list[str] = []
+    for name, tree in _package_trees(root):
+        for node, names, typing_only in _imports(tree):
+            for stack in SECOND_STACKS:
+                if _brings_in(names, stack):
+                    found.append(f"{name}:{node.lineno}: imports {stack}")
+            if _brings_in(names, "httpx") and name not in HTTPX_ALLOWED and not typing_only:
+                found.append(f"{name}:{node.lineno}: imports httpx")
+    return found
+
+
+def _net_builders(root: Path) -> list[str]:
+    """Each call of ``Net(...)`` or ``<anything>.Net(...)`` outside net.py and app.py."""
+    found: list[str] = []
+    for name, tree in _package_trees(root):
+        if name in NET_BUILDERS:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id == "Net")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "Net")
+            ):
+                found.append(f"{name}:{node.lineno}: builds a Net")
+    return found
+
+
+def _plant(root: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+def test_only_net_py_passes_uncapped() -> None:
+    assert _uncapped_uses(ROOT) == []
+
+
+@pytest.mark.parametrize(
+    ("planted", "form"),
+    [
+        ("net.get(url, kind='cdx', uncapped=True)\n", "uncapped= keyword"),
+        ("net.get(url, kind='cdx', uncapped=flag)\n", "uncapped= keyword"),
+        ("net.get(url, kind='cdx', **{'uncapped': True})\n", "the text 'uncapped'"),
+    ],
+)
+def test_the_uncapped_guard_catches_a_planted_file(tmp_path: Path, planted: str, form: str) -> None:
+    root = _plant(
+        tmp_path,
+        {
+            "pastsearch/net.py": (
+                "def get(url, *, uncapped=False):\n    return get(url, uncapped=True)\n"
+            ),
+            "pastsearch/lanes/planted.py": planted,
+        },
+    )
+    assert _uncapped_uses(root) == [f"pastsearch/lanes/planted.py:1: {form}"]
+
+
+def test_no_module_brings_in_a_second_http_stack() -> None:
+    assert _second_http_stacks(ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "import requests\n",
+        "from requests.adapters import HTTPAdapter\n",
+        "import urllib.request\n",
+        "from urllib import request\n",
+        "from urllib.request import urlopen\n",
+        "import http.client\n",
+        "from http import client\n",
+        "import urllib3\n",
+        "import aiohttp\n",
+        "import wayback\n",
+        "from wayback import WaybackClient\n",
+        "import httpx\n",
+        "from httpx import Client\n",
+        "def f():\n    import httpx\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    import httpx\n",
+    ],
+)
+def test_the_http_stack_guard_catches_a_planted_file(tmp_path: Path, planted: str) -> None:
+    root = _plant(tmp_path, {"pastsearch/lanes/planted.py": planted})
+    assert len(_second_http_stacks(root)) == 1
+
+
+def test_the_http_stack_guard_lets_through_what_is_allowed(tmp_path: Path) -> None:
+    root = _plant(
+        tmp_path,
+        {
+            "pastsearch/net.py": "import httpx\n",
+            "pastsearch/app.py": "from httpx import BaseTransport\n",
+            "pastsearch/ai/llm.py": "import httpx\n",
+            "pastsearch/lanes/typed.py": (
+                "from typing import TYPE_CHECKING\n"
+                "import typing\n"
+                "if TYPE_CHECKING:\n    import httpx\n"
+                "if typing.TYPE_CHECKING:\n    from httpx import Response\n"
+            ),
+            "pastsearch/parse.py": (
+                "import urllib.parse\nfrom urllib.parse import urlsplit\n"
+                "from http import HTTPStatus\nimport http.cookies\n"
+                "from pastsearch import wayback\nfrom . import requests\n"
+            ),
+        },
+    )
+    assert _second_http_stacks(root) == []
+
+
+def test_only_app_builds_a_net() -> None:
+    assert _net_builders(ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "from pastsearch.net import Net\nnet = Net(cfg)\n",
+        "import pastsearch.net as n\nnet = n.Net(cfg, transport=None)\n",
+    ],
+)
+def test_the_one_net_guard_catches_a_planted_file(tmp_path: Path, planted: str) -> None:
+    root = _plant(
+        tmp_path,
+        {
+            "pastsearch/net.py": "class Net: ...\ndefault = Net()\n",
+            "pastsearch/app.py": "from pastsearch.net import Net\nnet = Net(cfg)\n",
+            "pastsearch/planted.py": planted,
+            "pastsearch/typed.py": "from pastsearch.net import Net\ndef f(net: Net) -> Net: ...\n",
+        },
+    )
+    assert _net_builders(root) == ["pastsearch/planted.py:2: builds a Net"]

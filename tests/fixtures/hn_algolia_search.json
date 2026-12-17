@@ -1,0 +1,135 @@
+{
+ "hits": [
+  {
+   "created_at": "2010-01-01T00:00:00.000Z",
+   "title": "Show HN: a kite simulator",
+   "url": "http://kitesim.example.com/",
+   "author": "fixtureuser_a",
+   "points": 57,
+   "story_text": null,
+   "comment_text": null,
+   "num_comments": 12,
+   "story_id": null,
+   "story_title": null,
+   "story_url": null,
+   "parent_id": null,
+   "created_at_i": 1262304000,
+   "_tags": [
+    "story",
+    "author_fixtureuser_a",
+    "story_9000001"
+   ],
+   "objectID": "9000001",
+   "_highlightResult": {
+    "title": {
+     "value": "Show HN: a <em>kite</em> simulator",
+     "matchLevel": "full",
+     "fullyHighlighted": false,
+     "matchedWords": [
+      "kite"
+     ]
+    },
+    "url": {
+     "value": "http://kitesim.example.com/",
+     "matchLevel": "none",
+     "matchedWords": []
+    },
+    "author": {
+     "value": "fixtureuser_a",
+     "matchLevel": "none",
+     "matchedWords": []
+    }
+   }
+  },
+  {
+   "created_at": "2010-06-01T00:00:00.000Z",
+   "title": "How to fly a kite in low wind",
+   "url": "http://kites.example.net/build/diamond.html",
+   "author": "fixtureuser_b",
+   "points": 12,
+   "story_text": null,
+   "comment_text": null,
+   "num_comments": 3,
+   "story_id": null,
+   "story_title": null,
+   "story_url": null,
+   "parent_id": null,
+   "created_at_i": 1275350400,
+   "_tags": [
+    "story",
+    "author_fixtureuser_b",
+    "story_9000002"
+   ],
+   "objectID": "9000002",
+   "_highlightResult": {
+    "title": {
+     "value": "How to fly a <em>kite</em> in low wind",
+     "matchLevel": "full",
+     "fullyHighlighted": false,
+     "matchedWords": [
+      "kite"
+     ]
+    },
+    "url": {
+     "value": "http://kites.example.net/build/diamond.html",
+     "matchLevel": "none",
+     "matchedWords": []
+    },
+    "author": {
+     "value": "fixtureuser_b",
+     "matchLevel": "none",
+     "matchedWords": []
+    }
+   }
+  },
+  {
+   "created_at": "2011-01-01T00:00:00.000Z",
+   "title": "The kite wiki turns six",
+   "url": "http://kites.example.net/",
+   "author": "fixtureuser_c",
+   "points": 4,
+   "story_text": null,
+   "comment_text": null,
+   "num_comments": 0,
+   "story_id": null,
+   "story_title": null,
+   "story_url": null,
+   "parent_id": null,
+   "created_at_i": 1293840000,
+   "_tags": [
+    "story",
+    "author_fixtureuser_c",
+    "story_9000003"
+   ],
+   "objectID": "9000003",
+   "_highlightResult": {
+    "title": {
+     "value": "The <em>kite</em> wiki turns six",
+     "matchLevel": "full",
+     "fullyHighlighted": false,
+     "matchedWords": [
+      "kite"
+     ]
+    },
+    "url": {
+     "value": "http://kites.example.net/",
+     "matchLevel": "none",
+     "matchedWords": []
+    },
+    "author": {
+     "value": "fixtureuser_c",
+     "matchLevel": "none",
+     "matchedWords": []
+    }
+   }
+  }
+ ],
+ "nbHits": 3,
+ "page": 0,
+ "nbPages": 1,
+ "hitsPerPage": 20,
+ "exhaustiveNbHits": true,
+ "query": "kite",
+ "params": "query=kite&tags=story&numericFilters=created_at_i%3E%3D1262304000%2Ccreated_at_i%3C%3D1325376000",
+ "processingTimeMS": 1
+}

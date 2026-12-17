@@ -1,37 +1,47 @@
 """The single choke point for every remote request (brief section 5).
 
-Every lane sends through ``Net.get`` (or, for a different HTTP backend such as
-the EDGI ``wayback`` package, wraps its own call in ``Net.before_request`` and
-``Net.after_request``), so the manners towards the Internet Archive hold in
-one place:
+Every lane sends through ``Net.get``, so the manners towards the Internet
+Archive and the other public archives hold in one place. There is one HTTP
+stack (httpx, here); no other module opens a connection of its own, and
+``tests/test_project.py`` checks that.
 
 * one ``httpx.Client`` with the configured time-out (15 s connect and read by
   default), no proxy taken from the environment, and ``User-Agent:
-  pastsearch/<version> (+<contact>)`` on every request. ``Net.get`` also keeps
-  an overall deadline of the same length for the whole exchange and refuses a
-  body larger than ``max_body_bytes``, so a slow or huge answer cannot hold a
-  call (rule 6: never hang on the network);
+  pastsearch/<version> (+<contact>)`` on every request (with ``; agent model
+  <name>`` when ``cfg.agent_model`` is set). ``Net.get`` also keeps an overall
+  deadline of the same length for the whole exchange and refuses a body
+  larger than ``max_body_bytes``, so a slow or huge answer cannot hold a call
+  (rule 6: never hang on the network);
 * accounting per request on the wire, not per call: ``Net.get`` follows
   redirects itself, one hop at a time, and every hop is accounted for on its
   own. The kind of a hop comes from where it goes: anything sent to
-  ``archive.org`` or a subdomain is a Wayback request (``cdx`` for the CDX and
-  availability APIs, ``wayback_page`` for the rest) whatever kind the caller
-  named, so a live URL that redirects into the Wayback Machine is still capped,
-  paced and held;
-* token buckets with even spacing: CDX and availability calls at
-  ``cdx_per_minute``, Wayback page fetches at ``tool_fetch_per_second``, and
-  page fetches from the frontier worker additionally at
-  ``worker_fetch_per_second``. The buckets live on the ``Net`` object, and the
-  application keeps one ``Net`` per process, so tools and the worker share them.
-  ``ArchiveLock`` (taken by ``App``) keeps a second process from sending to the
-  Archive at the same time;
+  ``archive.org`` or a subdomain is a Wayback request (``cdx`` for the shared
+  24-a-minute pool of ``CDX_POOL_PATHS``: the CDX, availability and timemap
+  APIs and the item search and metadata APIs; ``wayback_page`` for the rest)
+  whatever kind the caller named, so a live URL that redirects into the
+  Wayback Machine is still capped, paced and held. A redirect from the Archive
+  to another host is not followed (``NetError``): a replay must never send a
+  request to a third-party host;
+* token buckets with even spacing: the cdx pool at ``cdx_per_minute``, Wayback
+  page fetches at ``tool_fetch_per_second``, page fetches from the frontier
+  worker additionally at ``worker_fetch_per_second``, and requests of kind
+  ``other`` to a paced host (``set_host_rate``; Arquivo.pt, HN search and both
+  Common Crawl hosts from the configuration) at that host's rate. The buckets
+  live on the ``Net`` object, and the application keeps one ``Net`` per
+  process, so tools and the worker share them. ``ArchiveLock`` (taken by
+  ``App``) keeps a second process from sending to the Archive at the same time;
 * the per-answer cap: an ``AnswerBudget`` carried in a ``ContextVar`` that every
   Wayback request spends from (cached results never reach this module, so they
-  never count). ``answer_budget`` is re-entrant and ``submit_in_context`` carries
-  the budget into worker threads, so one tool call chain shares one cap. A
-  Wayback request with no budget open is a programming error (``RuntimeError``)
-  unless it says why it may go uncapped: ``worker=True`` (the frontier worker,
-  bounded by its daily budget in the store) or ``uncapped=True``;
+  never count). ``answer_budget`` and ``ensure_budget`` are re-entrant and
+  ``submit_in_context`` carries the budget into worker threads, so one tool
+  call chain shares one cap. A Wayback request with no budget open is a
+  programming error (``RuntimeError``) unless it says why it may go uncapped:
+  ``worker=True`` (the frontier worker) or ``uncapped=True`` (net.py only);
+* daily limits (``DAILY_NAMES``): an injected ``DailyCounter`` is checked
+  before a request and spent at the moment it goes out, for the Archive
+  (``wayback``, plus ``ia_items`` for its item APIs) and for each lane host
+  (``LANE_HOSTS``). Workers and ``uncapped`` requests are not exempt. A spent
+  limit raises ``BudgetExhausted`` and nothing is sent;
 * the offline detector (``Uplink``): it flips after ``offline_after_failures``
   consecutive infrastructure failures that involve the Archive or at least two
   different hosts, lets one probe through per ``offline_probe_seconds`` while
@@ -39,11 +49,17 @@ one place:
   at once with ``Offline``: it never hangs. Failures of the open web (kind
   ``live``) never count, and a live request never takes the probe slot: a dead
   blog is not an outage;
-* rate-limit holds: a 429 (or a 503 carrying ``Retry-After``) from the Archive
-  holds every further request to it for at least ``MIN_RETRY_AFTER`` seconds.
-  Holds and the uplink are checked again after the bucket wait, so a request
-  that was waiting when the hold began is not sent. Nothing in this module ever
-  retries; the caller decides what to do next.
+* holds: ``Net.hold`` holds every request to a host (all kinds except
+  ``live``). The Archive's own rate-limit answers (a 429, or a 503 carrying
+  ``Retry-After``) follow the Archive policy: ``Retry-After`` when it is
+  usable, else 15 minutes doubling per further answer up to a day, and the
+  third such answer in one UTC day holds until the next UTC midnight. A 429
+  from a lane host holds that host for ``Retry-After`` or 15 minutes. Holds
+  and the uplink are checked again after the bucket wait, so a request that
+  was waiting when a hold began is not sent. Holds (as wall-clock expiry
+  times) and the policy's count are saved through an injected ``NetState``,
+  so they outlive a restart. Nothing in this module ever retries; the caller
+  decides what to do next.
 
 Clocks and sleeps are injectable so the tests never really sleep.
 """
@@ -51,6 +67,8 @@ Clocks and sleeps are injectable so the tests never really sleep.
 from __future__ import annotations
 
 import contextvars
+import logging
+import math
 import os
 import threading
 import time
@@ -60,26 +78,39 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NoReturn, Protocol
 
 import httpx
 
-from pastsearch.config import MAX_PER_ANSWER_CAP, Config
+from pastsearch.config import MAX_LANE_PER_SECOND, MAX_PER_ANSWER_CAP, Config
 from pastsearch.util import host_of
 
 __all__ = [
+    "ARCHIVE_429_FIRST_HOLD",
+    "ARCHIVE_429_STRIKES",
     "ARCHIVE_HOST",
+    "CDX_POOL_PATHS",
+    "DAILY_NAMES",
     "DEFAULT_PER_ANSWER_CAP",
     "DEFAULT_RETRY_AFTER",
+    "IA_ITEM_PATHS",
     "KINDS",
+    "LANE_429_HOLD",
+    "LANE_HOSTS",
+    "MAX_RETRY_AFTER",
     "MIN_RETRY_AFTER",
     "WAYBACK_KINDS",
     "AnswerBudget",
     "ArchiveBusy",
     "ArchiveLock",
+    "BudgetExhausted",
     "CapExceeded",
+    "DailyCounter",
+    "Excluded",
     "Net",
     "NetError",
+    "NetState",
+    "NotArchived",
     "Offline",
     "PastsearchError",
     "RateLimited",
@@ -88,19 +119,60 @@ __all__ = [
     "answer_budget",
     "archive_kind",
     "current_budget",
+    "daily_names",
+    "ensure_budget",
+    "lane_of_host",
     "parse_retry_after",
     "submit_in_context",
 ]
 
+log = logging.getLogger("pastsearch")
+
 KINDS = frozenset({"cdx", "wayback_page", "other", "live"})
 WAYBACK_KINDS = frozenset({"cdx", "wayback_page"})
-DEFAULT_RETRY_AFTER = 60.0  # seconds, when a 429 carries no usable Retry-After
+# Kept for compatibility: the hold of after_request(retry_after=<zero or less>)
+# and the default of parse_retry_after. Archive answers use the policy below.
+DEFAULT_RETRY_AFTER = 60.0
 MIN_RETRY_AFTER = 10.0  # a rate limit always means a real pause, whatever the header says
 MAX_RETRY_AFTER = 86400.0  # a hold never lasts longer than a day, whatever the header says
 DEFAULT_PER_ANSWER_CAP = MAX_PER_ANSWER_CAP
 # web.archive.org (CDX, replay) and archive.org (availability) are one service:
 # a rate limit from either holds both.
 ARCHIVE_HOST = "archive.org"
+
+# The Archive 429 policy (BUILD2_NOTES decision 5): without a usable
+# Retry-After the first hold of a UTC day is 15 minutes, doubling with each
+# further one up to a day; the third rate-limit answer of a UTC day holds
+# until the next UTC midnight.
+ARCHIVE_429_FIRST_HOLD = 900.0
+ARCHIVE_429_STRIKES = 3
+# A 429 from a lane host without a usable Retry-After holds that host this long.
+LANE_429_HOLD = 900.0
+
+# Paths on an Archive host that share the 24-a-minute pool with the CDX API
+# (BRIEF_CORRECTIONS: CDX and timemap share one pool; BUILD2_NOTES decision 6:
+# the item search and metadata APIs too).
+CDX_POOL_PATHS: tuple[str, ...] = (
+    "/cdx",
+    "/wayback/available",
+    "/web/timemap",
+    "/advancedsearch.php",
+    "/services/search/",
+    "/metadata/",
+)
+# The Archive's item search and metadata APIs: they also spend "ia_items".
+IA_ITEM_PATHS: tuple[str, ...] = ("/advancedsearch.php", "/services/search/", "/metadata/")
+
+# The other public services, by daily counter name. A host and its subdomains count.
+LANE_HOSTS: dict[str, tuple[str, ...]] = {
+    "arquivo": ("arquivo.pt",),
+    "hn": ("hn.algolia.com",),
+    "commoncrawl": ("index.commoncrawl.org", "data.commoncrawl.org"),
+}
+# Every daily counter a request may spend from.
+DAILY_NAMES: tuple[str, ...] = ("wayback", "ia_items", "arquivo", "hn", "commoncrawl")
+
+_DAY_SECONDS = 86400.0
 
 # ---------------------------------------------------------------- exceptions
 
@@ -152,15 +224,90 @@ class ArchiveBusy(PastsearchError):
     """Another process holds the Archive lane (brief §5: one process for all Wayback traffic)."""
 
 
+class BudgetExhausted(PastsearchError):
+    """A daily request limit is used up: nothing was sent.
+
+    ``name`` is the counter (one of ``DAILY_NAMES``) and ``retry_after_s`` the
+    seconds until the next 00:00 UTC by the ``Net``'s wall clock, when it
+    resets. The message names neither a URL nor a query. Raises
+    ``ValueError`` for a name outside ``DAILY_NAMES`` or a ``retry_after_s``
+    that is not a finite number of at least 0.
+    """
+
+    error_kind = "budget_exhausted"
+
+    def __init__(self, message: str, *, name: str, retry_after_s: float) -> None:
+        if name not in DAILY_NAMES:
+            raise ValueError(f"unknown daily counter {name!r}; expected one of {DAILY_NAMES}")
+        if (
+            isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, int | float)
+            or not math.isfinite(retry_after_s)
+            or retry_after_s < 0
+        ):
+            raise ValueError("retry_after_s must be a finite number of seconds, at least 0")
+        super().__init__(message)
+        self.name = name
+        self.retry_after_s = float(retry_after_s)
+
+
+class Excluded(PastsearchError):
+    """The address or capture is excluded from this service (the exclusion ledger).
+
+    The message never names the address: echoing it would hint that it exists.
+    """
+
+    error_kind = "excluded"
+
+    def __init__(self, message: str = "that address is excluded from this service") -> None:
+        super().__init__(message)
+
+
+class NotArchived(PastsearchError):
+    """No copy of the address was found in the sources asked. Never means "did not exist"."""
+
+    error_kind = "not_found"
+
+    def __init__(self, message: str = "no copy of that address was found") -> None:
+        super().__init__(message)
+
+
+def _budget_exhausted(name: str, wall_now: float) -> BudgetExhausted:
+    return BudgetExhausted(
+        f"the daily {name} request limit is used up; it resets at 00:00 UTC",
+        name=name,
+        retry_after_s=_seconds_to_utc_midnight(wall_now),
+    )
+
+
+def _seconds_to_utc_midnight(wall_now: float) -> float:
+    """Seconds from ``wall_now`` (Unix seconds) to the next 00:00 UTC; at least 1.0."""
+    midnight = (math.floor(wall_now / _DAY_SECONDS) + 1) * _DAY_SECONDS
+    return max(1.0, midnight - wall_now)
+
+
+def _utc_day(wall_now: float) -> str:
+    """The UTC day of ``wall_now`` (Unix seconds) as ``YYYY-MM-DD``."""
+    return datetime.fromtimestamp(wall_now, UTC).strftime("%Y-%m-%d")
+
+
 # --------------------------------------------------------------- kinds by host
+
+
+def _path_of(text: str) -> str:
+    try:
+        return httpx.URL(text).path
+    except (httpx.InvalidURL, ValueError, TypeError):
+        return ""
 
 
 def archive_kind(url: str | httpx.URL | None) -> str | None:
     """``cdx`` or ``wayback_page`` for a request to the Internet Archive; None for any other host.
 
-    ``archive.org`` and every subdomain count. The CDX API (``/cdx...``) and
-    the availability API (``/wayback/available``) are ``cdx``; everything else
-    there (replays, mementos) is ``wayback_page``.
+    ``archive.org`` and every subdomain count. A path starting with one of
+    ``CDX_POOL_PATHS`` (the CDX, availability and timemap APIs, the item
+    search and metadata APIs) is ``cdx``, the shared 24-a-minute pool;
+    everything else there (replays, mementos) is ``wayback_page``.
     """
     if url is None:
         return None
@@ -168,13 +315,77 @@ def archive_kind(url: str | httpx.URL | None) -> str | None:
     host = host_of(text)
     if not host or not (host == ARCHIVE_HOST or host.endswith("." + ARCHIVE_HOST)):
         return None
-    try:
-        path = httpx.URL(text).path
-    except (httpx.InvalidURL, ValueError, TypeError):
-        path = ""
-    if path.startswith(("/cdx", "/wayback/available")):
+    if _path_of(text).startswith(CDX_POOL_PATHS):
         return "cdx"
     return "wayback_page"
+
+
+def lane_of_host(url_or_host: str | httpx.URL) -> str | None:
+    """The ``LANE_HOSTS`` key whose host equals the URL's host or is a parent of it; None otherwise.
+
+    A bare host or a URL may be given; case and a leading ``www.`` do not
+    matter. ``notarquivo.pt`` is not ``arquivo.pt``. Raises ``ValueError``
+    for anything that is not text or an ``httpx.URL``.
+    """
+    if not isinstance(url_or_host, str | httpx.URL):
+        raise ValueError(f"expected a URL or a host name, got a {type(url_or_host).__name__}")
+    host = host_of(str(url_or_host))
+    if not host:
+        return None
+    for lane, hosts in LANE_HOSTS.items():
+        for name in hosts:
+            if host == name or host.endswith("." + name):
+                return lane
+    return None
+
+
+def daily_names(url: str | None, kind: str) -> tuple[str, ...]:
+    """The daily counters a request to ``url`` of ``kind`` spends from.
+
+    The Archive (``archive_kind(url)`` is not None, or ``url`` is None and
+    ``kind`` is a Wayback kind): ``("wayback",)``, plus ``"ia_items"`` when
+    the path starts with one of ``IA_ITEM_PATHS``. A ``LANE_HOSTS`` host (or a
+    subdomain) with any kind but ``live``: ``(lane,)``. Anything else,
+    including every ``live`` request that does not reach the Archive: ``()``.
+    Raises ``ValueError`` for a kind outside ``KINDS``.
+    """
+    if kind not in KINDS:
+        raise ValueError(f"unknown request kind {kind!r}; expected one of {sorted(KINDS)}")
+    if archive_kind(url) is not None or (url is None and kind in WAYBACK_KINDS):
+        if url is not None and _path_of(str(url)).startswith(IA_ITEM_PATHS):
+            return ("wayback", "ia_items")
+        return ("wayback",)
+    if url is None or kind == "live":
+        return ()
+    lane = lane_of_host(url)
+    return (lane,) if lane is not None else ()
+
+
+# ---------------------------------------------------- injected daily counter and state
+
+
+class DailyCounter(Protocol):
+    """Daily request counters, one per name in ``DAILY_NAMES`` (``app.StoreDailyCounter``)."""
+
+    def remaining(self, name: str) -> int:
+        """Requests left today under ``name``, at least 0; ``ValueError`` for an unknown name."""
+        ...
+
+    def spend(self, name: str, n: int = 1) -> None:
+        """Count ``n`` requests sent under ``name`` today."""
+        ...
+
+
+class NetState(Protocol):
+    """Where a ``Net`` keeps its holds across restarts (``app.StoreNetState``)."""
+
+    def load(self) -> Mapping[str, Any]:
+        """The state saved last; ``{}`` when nothing was saved."""
+        ...
+
+    def save(self, state: Mapping[str, Any]) -> None:
+        """Replace the saved state with ``state`` (plain JSON)."""
+        ...
 
 
 # -------------------------------------------------------------- token bucket
@@ -204,6 +415,14 @@ class TokenBucket:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._next_free: float | None = None
+
+    def set_rate(self, rate_per_second: float) -> None:
+        """Change the rate; slots already reserved keep their place. ValueError unless > 0."""
+        if not rate_per_second > 0:
+            raise ValueError("rate_per_second must be greater than 0")
+        with self._lock:
+            self.rate = float(rate_per_second)
+            self.interval = 1.0 / self.rate
 
     def acquire(self) -> float:
         """Wait for the next permit; return the seconds waited (0.0 when it was free)."""
@@ -332,13 +551,27 @@ class Uplink:
 # ------------------------------------------------------------ answer budget
 
 
+def _check_cap(cap: object) -> int:
+    """``cap`` as a whole number of requests; ValueError unless it is one, at least 0 (not a bool)."""
+    if (
+        isinstance(cap, bool)
+        or not isinstance(cap, int | float)
+        or not math.isfinite(cap)
+        or cap < 0
+        or cap != int(cap)
+    ):
+        raise ValueError(f"cap must be a whole number of requests, at least 0, got {cap!r}")
+    return int(cap)
+
+
 class AnswerBudget:
-    """At most ``cap`` Wayback requests for one answer (one tool call chain). Thread-safe."""
+    """At most ``cap`` Wayback requests for one answer (one tool call chain). Thread-safe.
+
+    ``cap`` must be a whole number of at least 0, else ``ValueError``.
+    """
 
     def __init__(self, cap: int = DEFAULT_PER_ANSWER_CAP) -> None:
-        if cap < 0:
-            raise ValueError("cap must not be negative")
-        self.cap = int(cap)
+        self.cap = _check_cap(cap)
         self._used = 0
         self._lock = threading.Lock()
 
@@ -390,17 +623,41 @@ def answer_budget(cap: int | None = None) -> Iterator[AnswerBudget]:
     Re-entrant: inside an open budget a nested ``answer_budget`` joins the
     outer one (its own ``cap`` is ignored), so ``search_past`` calling
     ``fetch`` still spends from one cap. ``cap`` None means the default, 6.
+    A ``cap`` that is not a whole number of at least 0 raises ``ValueError``,
+    nested or not.
     """
+    size = DEFAULT_PER_ANSWER_CAP if cap is None else _check_cap(cap)
     outer = _BUDGET.get()
     if outer is not None:
         yield outer
         return
-    budget = AnswerBudget(DEFAULT_PER_ANSWER_CAP if cap is None else cap)
+    budget = AnswerBudget(size)
     token = _BUDGET.set(budget)
     try:
         yield budget
     finally:
         _BUDGET.reset(token)
+
+
+@contextmanager
+def ensure_budget(cap: int | None = None) -> Iterator[AnswerBudget]:
+    """Yield the AnswerBudget already open in this context, else open one with answer_budget(cap).
+
+    A nested call never opens a second budget and never changes the open
+    budget's cap, whatever ``cap`` says, so nested tool calls (``search_past``
+    calling ``fetch``) share one cap. ``cap`` None means the default, 6.
+    ``ValueError`` for a bad cap exactly as ``answer_budget``: a value that is
+    not a whole number of at least 0, nested or not. Every tool function
+    opens one around all its work; library code never does.
+    """
+    if cap is not None:
+        _check_cap(cap)
+    outer = _BUDGET.get()
+    if outer is not None:
+        yield outer
+        return
+    with answer_budget(cap) as budget:
+        yield budget
 
 
 def submit_in_context[**P, T](
@@ -467,6 +724,30 @@ def parse_retry_after(
             reference = reference.replace(tzinfo=UTC)
         seconds = (when - reference).total_seconds()
     return _hold_seconds(seconds, default)
+
+
+def _usable_retry_after(value: str | None, reference: datetime) -> float | None:
+    """The hold a ``Retry-After`` header asks for, clamped to MIN .. MAX; None when it asks nothing.
+
+    None for a missing, blank or unreadable header, and for one that is not a
+    finite number of seconds above 0 (an HTTP date already past included):
+    the caller then applies its own default, never 60 s. An HTTP date is
+    measured against ``reference`` (the response's ``Date`` header, else the
+    ``Net``'s wall clock).
+    """
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        when = _http_date(text)
+        if when is None:
+            return None
+        seconds = (when - reference).total_seconds()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(max(seconds, MIN_RETRY_AFTER), MAX_RETRY_AFTER)
 
 
 def _hold_key(host: str) -> str:
@@ -557,8 +838,20 @@ def _unlock_file(handle: IO[bytes]) -> None:
 # ---------------------------------------------------------------------- Net
 
 
+def _finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+
+
 class Net:
-    """Every remote request pastsearch makes goes through one of these."""
+    """Every remote request pastsearch makes goes through one of these.
+
+    ``daily`` (a ``DailyCounter``) enforces the daily limits; None means no
+    daily limits (unit tests of other rules). ``state`` (a ``NetState``) keeps
+    the holds and the Archive 429 count across restarts; None keeps them in
+    memory only. ``wall_clock`` (Unix seconds) decides the UTC day and the
+    saved expiry times; ``clock`` (monotonic) paces and times everything
+    else. Every default keeps the behaviour of a ``Net`` built without them.
+    """
 
     def __init__(
         self,
@@ -568,10 +861,36 @@ class Net:
         sleep: Callable[[float], object] = time.sleep,
         *,
         archive_lock: ArchiveLock | None = None,
+        daily: DailyCounter | None = None,
+        state: NetState | None = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.cfg = cfg
         self._clock = clock
         self._sleep = sleep
+        self._wall_clock = wall_clock
+        self.daily = daily
+        self._state = state
+        self.uplink = Uplink(cfg.offline_after_failures, cfg.offline_probe_seconds, clock)
+        self.cdx_bucket = TokenBucket(cfg.cdx_per_minute / 60.0, clock, sleep)
+        self.page_bucket = TokenBucket(cfg.tool_fetch_per_second, clock, sleep)
+        self.worker_bucket = TokenBucket(cfg.worker_fetch_per_second, clock, sleep)
+        self.archive_lock = archive_lock
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()  # one save at a time, in order
+        self._daily_lock = threading.Lock()  # the last check and the spend, together
+        self._holds: dict[str, float] = {}  # hold key -> expiry on ``clock``
+        self._hold_walls: dict[str, float] = {}  # hold key -> expiry on ``wall_clock``
+        self._archive_429: dict[str, Any] | None = None  # {"day", "count", "next_default_s"}
+        self._wayback_requests = 0
+        self._host_groups: dict[str, str] = {}  # paced host -> bucket key
+        self._group_buckets: dict[str, TokenBucket] = {}
+        # Arquivo.pt, HN and both Common Crawl hosts are paced from the
+        # configuration; the two Common Crawl hosts share one bucket.
+        for lane, hosts in LANE_HOSTS.items():
+            rate = getattr(cfg, f"{lane}_per_second")
+            for host in hosts:
+                self.set_host_rate(host, rate, group=lane)
         self.client = httpx.Client(
             timeout=httpx.Timeout(cfg.timeout_seconds),
             headers={"User-Agent": cfg.user_agent},
@@ -581,14 +900,7 @@ class Net:
             # an inherited ALL_PROXY must not reroute (or break) the Archive traffic.
             trust_env=False,
         )
-        self.uplink = Uplink(cfg.offline_after_failures, cfg.offline_probe_seconds, clock)
-        self.cdx_bucket = TokenBucket(cfg.cdx_per_minute / 60.0, clock, sleep)
-        self.page_bucket = TokenBucket(cfg.tool_fetch_per_second, clock, sleep)
-        self.worker_bucket = TokenBucket(cfg.worker_fetch_per_second, clock, sleep)
-        self.archive_lock = archive_lock
-        self._lock = threading.Lock()
-        self._holds: dict[str, float] = {}
-        self._wayback_requests = 0
+        self._restore_state()
 
     # ----------------------------------------------------------- bookkeeping
 
@@ -612,7 +924,17 @@ class Net:
         self.close()
 
     def held_for(self, url: str | None = None, kind: str = "cdx") -> float:
-        """Seconds left on a rate-limit hold for this URL's host (0.0 when none)."""
+        """Seconds left on a hold for this URL's host, any host (0.0 when none).
+
+        ``url`` may be a URL or a bare host; None means the Archive when
+        ``kind`` is a Wayback kind. A ``live`` request to a host outside the
+        Archive is never held, so it answers 0.0. ``ValueError`` for a kind
+        outside ``KINDS``.
+        """
+        self._check_kind(kind)
+        kind = archive_kind(url) or kind
+        if kind == "live":
+            return 0.0
         key = self._hold_target(kind, url)
         if key is None:
             return 0.0
@@ -622,12 +944,77 @@ class Net:
             return 0.0
         return max(0.0, until - self._clock())
 
+    def holds(self) -> dict[str, float]:
+        """Hold key -> seconds left, for the holds still in force (> 0).
+
+        The key is a host; ``archive.org`` stands for the Archive and every
+        subdomain of it.
+        """
+        now = self._clock()
+        with self._lock:
+            return {key: until - now for key, until in self._holds.items() if until > now}
+
+    def hold(self, url_or_host: str, seconds: float) -> None:
+        """Hold every request (all kinds except "live") to that host for ``seconds``.
+
+        Keyed like the rate-limit holds: ``archive.org`` and all its
+        subdomains are one key, any other host is its own key (a leading
+        ``www.`` and the case do not matter; subdomains are not covered). An
+        existing longer hold is kept. ``seconds`` is capped at
+        ``MAX_RETRY_AFTER`` (a day). The hold is saved through ``state`` at
+        once, so it outlives a restart. ``ValueError`` for an empty target or
+        ``seconds`` that is not a finite number above 0.
+        """
+        target = host_of(str(url_or_host)) if isinstance(url_or_host, str | httpx.URL) else ""
+        if not target:
+            raise ValueError("hold: name a host or a URL with a host")
+        if not _finite_number(seconds) or seconds <= 0:
+            raise ValueError(f"hold: seconds must be a finite number above 0, got {seconds!r}")
+        self._apply_hold(_hold_key(target), min(float(seconds), MAX_RETRY_AFTER))
+
+    def set_host_rate(self, host: str, per_second: float, *, group: str | None = None) -> None:
+        """Pace kind "other" requests to ``host`` (and its subdomains) through a TokenBucket.
+
+        Hosts given the same ``group`` share one bucket (the last rate given
+        for the group applies to all of them). ``ValueError`` for an empty
+        host, an empty group, or a rate that is not finite, <= 0 or above
+        ``config.MAX_LANE_PER_SECOND`` (5). Calling again replaces the rate.
+        Requests of kind ``live`` and Wayback requests are never paced here.
+        """
+        name = host_of(host) if isinstance(host, str) else ""
+        if not name:
+            raise ValueError("set_host_rate: host must be a non-empty host name")
+        if not _finite_number(per_second) or not 0 < per_second <= MAX_LANE_PER_SECOND:
+            raise ValueError(
+                f"set_host_rate: per_second must be above 0 and at most "
+                f"{MAX_LANE_PER_SECOND:g}, got {per_second!r}"
+            )
+        if group is not None and (not isinstance(group, str) or not group.strip()):
+            raise ValueError("set_host_rate: group must be non-empty text or None")
+        key = f"group:{group.strip()}" if group is not None else f"host:{name}"
+        with self._lock:
+            bucket = self._group_buckets.get(key)
+            if bucket is None:
+                self._group_buckets[key] = TokenBucket(per_second, self._clock, self._sleep)
+            else:
+                bucket.set_rate(per_second)
+            self._host_groups[name] = key
+
     def status(self) -> dict[str, Any]:
-        """A snapshot for ``health()``."""
+        """A snapshot for ``health()``.
+
+        ``holds`` is ``holds()``; ``daily`` maps every name in ``DAILY_NAMES``
+        to the requests left today when a daily counter is set, else ``{}``.
+        """
         now = self._clock()
         with self._lock:
             holds = {k: round(v - now, 1) for k, v in self._holds.items() if v > now}
             sent = self._wayback_requests
+        daily = (
+            {name: self.daily.remaining(name) for name in DAILY_NAMES}
+            if self.daily is not None
+            else {}
+        )
         return {
             "offline": self.uplink.offline,
             "consecutive_failures": self.uplink.failures,
@@ -636,6 +1023,8 @@ class Net:
             "rate_limit_holds": holds,
             "archive_lock_held": None if self.archive_lock is None else self.archive_lock.held,
             "user_agent": self.cfg.user_agent,
+            "holds": self.holds(),
+            "daily": daily,
         }
 
     @staticmethod
@@ -650,12 +1039,36 @@ class Net:
             return _hold_key(host) if host else None
         return ARCHIVE_HOST if kind in WAYBACK_KINDS else None
 
-    def _set_hold(self, key: str, seconds: float) -> None:
-        until = self._clock() + seconds
+    def _host_bucket(self, url: str | None) -> TokenBucket | None:
+        """The pacing bucket of the host of ``url`` (or of its nearest paced parent), if any."""
+        host = host_of(url) if url else ""
+        if not host:
+            return None
+        labels = host.split(".")
         with self._lock:
-            self._holds[key] = max(until, self._holds.get(key, until))
+            for i in range(len(labels)):
+                key = self._host_groups.get(".".join(labels[i:]))
+                if key is not None:
+                    return self._group_buckets[key]
+        return None
+
+    # ----------------------------------------------------------------- holds
+
+    def _apply_hold(self, key: str, seconds: float) -> float:
+        """Hold ``key`` for ``seconds`` (a longer hold in force is kept), save, return seconds left."""
+        now, wall = self._clock(), self._wall_clock()
+        with self._lock:
+            current = self._holds.get(key)
+            if current is None or now + seconds > current:
+                self._holds[key] = now + seconds
+                self._hold_walls[key] = wall + seconds
+            left = self._holds[key] - now
+        self._save_state()
+        return left
 
     def _raise_if_held(self, kind: str, url: str | None) -> None:
+        if kind == "live":
+            return  # the open web is never held
         target = self._hold_target(kind, url)
         if target is None:
             return
@@ -667,13 +1080,102 @@ class Net:
                 host=target,
             )
 
-    def _offline_error(self, why: str = "") -> Offline:
-        return Offline(
-            f"uplink offline after repeated network failures{why}; next probe in "
-            f"{self.uplink.seconds_to_probe():.0f} s"
-        )
+    # ------------------------------------------------------------ saved state
+
+    def _state_snapshot(self) -> dict[str, Any]:
+        """The state to save: holds still in force (wall-clock expiry) and the Archive 429 count."""
+        wall = self._wall_clock()
+        with self._lock:
+            state: dict[str, Any] = {
+                "holds": {key: until for key, until in self._hold_walls.items() if until > wall}
+            }
+            if self._archive_429 is not None:
+                state["archive_429"] = dict(self._archive_429)
+        return state
+
+    def _save_state(self) -> None:
+        """Save through ``state``; a failure is logged, never raised (the hold stays in memory)."""
+        if self._state is None:
+            return
+        with self._state_lock:
+            snapshot = self._state_snapshot()
+            try:
+                self._state.save(snapshot)
+            except Exception as exc:
+                log.warning(
+                    "pastsearch: the rate-limit holds could not be saved (%s); they hold "
+                    "until this process ends",
+                    type(exc).__name__,
+                )
+
+    def _restore_state(self) -> None:
+        """Load the saved holds still in force and the Archive 429 count; drop the rest.
+
+        A hold is restored for the seconds left on its wall-clock expiry,
+        capped at a day. Expired or unreadable entries are dropped and the
+        state is saved again. A state that cannot be loaded is logged and
+        treated as empty.
+        """
+        if self._state is None:
+            return
+        try:
+            saved = self._state.load()
+        except Exception as exc:
+            log.warning(
+                "pastsearch: the saved rate-limit holds could not be read (%s); "
+                "starting without them",
+                type(exc).__name__,
+            )
+            return
+        if not isinstance(saved, Mapping):
+            saved = {"holds": None}  # unreadable: drop it and save a clean state
+        changed = set(saved) - {"holds", "archive_429"} != set()
+        now, wall = self._clock(), self._wall_clock()
+        holds = saved.get("holds", {})
+        if not isinstance(holds, Mapping):
+            holds, changed = {}, True
+        restored: dict[str, tuple[float, float]] = {}
+        for key, expiry in holds.items():
+            name = _hold_key(host_of(key)) if isinstance(key, str) else ""
+            if not name or not _finite_number(expiry) or expiry <= wall:
+                changed = True  # unreadable or expired
+                continue
+            left = min(float(expiry) - wall, MAX_RETRY_AFTER)
+            if left < float(expiry) - wall or name != key:
+                changed = True
+            restored[name] = (now + left, wall + left)
+        record = saved.get("archive_429")
+        archive_429 = _read_archive_429(record)
+        if record is not None and archive_429 != record:
+            changed = True
+        with self._lock:
+            for name, (until, wall_until) in restored.items():
+                if until > self._holds.get(name, 0.0):
+                    self._holds[name] = until
+                    self._hold_walls[name] = wall_until
+            self._archive_429 = archive_429
+        if changed:
+            self._save_state()
 
     # ------------------------------------------------- the accounting, split
+
+    def _raise_if_daily_spent(self, names: tuple[str, ...]) -> None:
+        if self.daily is None:
+            return
+        for name in names:
+            if self.daily.remaining(name) <= 0:
+                raise _budget_exhausted(name, self._wall_clock())
+
+    def _spend_daily(self, names: tuple[str, ...]) -> None:
+        """Check every counter once more and spend one from each, as one step."""
+        if self.daily is None or not names:
+            return
+        with self._daily_lock:
+            for name in names:  # another thread may have spent the last one meanwhile
+                if self.daily.remaining(name) <= 0:
+                    raise _budget_exhausted(name, self._wall_clock())
+            for name in names:
+                self.daily.spend(name, 1)
 
     def before_request(
         self,
@@ -688,17 +1190,33 @@ class Net:
         ``url`` names the target. A URL on ``archive.org`` (or a subdomain) is
         always a Wayback request, whatever ``kind`` says; without a URL the
         Wayback kinds are taken to be for the Archive and the others are not
-        checked for holds.
+        checked for holds, pacing or daily limits.
 
-        In order: a Wayback request with no ``answer_budget`` open must say
-        ``worker=True`` or ``uncapped=True`` (else ``RuntimeError``); the Archive
-        lock, when the ``Net`` has one (``ArchiveBusy``); the uplink
-        (``Offline`` at once when offline and no probe is due; a ``live``
-        request never probes); the rate-limit hold (``RateLimited``); the
-        per-answer budget (``CapExceeded``); the probe slot, taken only now;
-        the token buckets; and once more the hold and the uplink, which may
-        have changed while this request waited. A request refused after its
-        budget was spent gets the spend back.
+        In this order (contract section 4.3):
+
+        1. the kind is checked (``ValueError``) and taken from the URL for the
+           Archive;
+        2. a Wayback request with no ``answer_budget`` open must say
+           ``worker=True`` or ``uncapped=True`` (else ``RuntimeError``);
+        3. the Archive lock, when the ``Net`` has one (``ArchiveBusy``);
+        4. the uplink: ``Offline`` at once when offline and no probe is due
+           (a ``live`` request never probes);
+        5. a hold on the host, for every kind except ``live``
+           (``RateLimited``);
+        6. the daily limits of ``daily_names(url, kind)``: ``BudgetExhausted``
+           when one has none left; nothing is spent yet. Workers and
+           ``uncapped`` requests are not exempt;
+        7. the per-answer budget, for Wayback requests while one is open
+           (``CapExceeded``);
+        8. the probe slot, taken only now; then the buckets (``cdx``: the cdx
+           pool; ``wayback_page``: the worker bucket for ``worker=True``, then
+           the page bucket; ``other`` to a paced host: its host bucket);
+        9. the hold and the uplink once more, which may have changed while
+           this request waited;
+        10. the daily counters are checked once more and spent, one each: the
+            request is about to go out. A daily spend is never refunded.
+
+        A request refused after its per-answer spend gets that spend back.
         """
         self._check_kind(kind)
         kind = archive_kind(url) or kind
@@ -718,6 +1236,8 @@ class Net:
         if offline and (kind == "live" or not probe_due):
             raise self._offline_error()
         self._raise_if_held(kind, url)
+        names = daily_names(url, kind)
+        self._raise_if_daily_spent(names)
         if budget is not None:
             budget.spend()
         try:
@@ -732,10 +1252,15 @@ class Net:
                 if worker:
                     waited += self.worker_bucket.acquire()
                 waited += self.page_bucket.acquire()
+            elif kind == "other":
+                bucket = self._host_bucket(url)
+                if bucket is not None:
+                    waited += bucket.acquire()
             # A 429 or an outage may have arrived while this request waited.
             self._raise_if_held(kind, url)
             if self.uplink.went_offline_since(generation):
                 raise self._offline_error(" while this request waited")
+            self._spend_daily(names)
         except BaseException:
             if budget is not None:
                 budget.refund()
@@ -760,8 +1285,8 @@ class Net:
         offline detector unless the request was ``live`` (a URL on the Archive
         is never live). ``retry_after`` (seconds) reports a rate limit and
         starts a hold on the target of at least ``MIN_RETRY_AFTER`` seconds
-        (``DEFAULT_RETRY_AFTER`` for zero or less); the caller then raises
-        ``RateLimited`` itself and does not retry.
+        (``DEFAULT_RETRY_AFTER`` for zero or less), saved like every hold; the
+        caller then raises ``RateLimited`` itself and does not retry.
         """
         self._check_kind(kind)
         kind = archive_kind(url) or kind
@@ -772,7 +1297,13 @@ class Net:
         if retry_after is not None:
             target = self._hold_target(kind, url)
             if target is not None:
-                self._set_hold(target, _hold_seconds(retry_after))
+                self._apply_hold(target, _hold_seconds(retry_after))
+
+    def _offline_error(self, why: str = "") -> Offline:
+        return Offline(
+            f"uplink offline after repeated network failures{why}; next probe in "
+            f"{self.uplink.seconds_to_probe():.0f} s"
+        )
 
     # ------------------------------------------------------------------ get
 
@@ -790,18 +1321,24 @@ class Net:
     ) -> httpx.Response:
         """GET ``url`` with every manner applied. Never retries.
 
-        ``kind``: ``cdx`` (Wayback CDX and availability), ``wayback_page``
-        (Wayback replay), ``other`` (Common Crawl, Arquivo.pt, HN, SearXNG) or
-        ``live`` (the open web). A request to ``archive.org`` is a Wayback
-        request whatever the kind. Redirects are followed one hop at a time,
-        and each hop is accounted for as a request of its own: it spends from
-        the budget, waits on the bucket and honours holds by its own target.
-        ``timeout`` may shorten the configured time-out, never lengthen it; it
-        bounds each read and also the whole exchange (all hops, bodies
-        included, bucket waits excluded). A body over ``cfg.max_body_bytes``
-        is refused. Raises ``Offline``, ``RateLimited``, ``CapExceeded``,
-        ``ArchiveBusy`` or ``NetError``; any HTTP status otherwise comes back as
-        the response, with ``history`` holding the hops before it.
+        ``kind``: ``cdx`` (the Archive's cdx pool), ``wayback_page`` (Wayback
+        replay), ``other`` (Common Crawl, Arquivo.pt, HN, SearXNG) or ``live``
+        (the open web). A request to ``archive.org`` is a Wayback request
+        whatever the kind. Redirects are followed one hop at a time, and each
+        hop is accounted for as a request of its own: it spends from the
+        budget and the daily counters, waits on the bucket and honours holds
+        by its own target. ``timeout`` may shorten the configured time-out,
+        never lengthen it; it bounds each read and also the whole exchange
+        (all hops, bodies included, bucket waits excluded). A body over
+        ``cfg.max_body_bytes`` is refused.
+
+        Raises ``Offline``, ``RateLimited`` (a hold in force, or one this
+        answer started: see the Archive 429 policy and the lane-host 429 in
+        the module docstring), ``BudgetExhausted``, ``CapExceeded``,
+        ``ArchiveBusy`` or ``NetError`` (also for a redirect from the Archive
+        to another host, which is never followed); any other HTTP status
+        comes back as the response, with ``history`` holding the hops before
+        it.
         """
         self._check_kind(kind)
         self._check_url(url)
@@ -826,6 +1363,13 @@ class Net:
             hop_url = str(request.url)
             if history:
                 self._check_url(hop_url)  # a redirect to ftp: or mailto: is not followed
+                if archive_kind(str(history[-1].url)) is not None and archive_kind(hop_url) is None:
+                    # The Archive answers for captures; a redirect out of it would send a
+                    # request to a third-party host (in shared mode too). Not followed.
+                    raise NetError(
+                        f"GET {url}: a redirect from the Archive to another host was not followed",
+                        url=url,
+                    )
             hop_kind = self._hop_kind(kind, hop_url, first=not history)
             self.before_request(hop_kind, worker, url=hop_url, uncapped=uncapped)
             started = self._clock()
@@ -947,19 +1491,93 @@ class Net:
             )
         return b"".join(chunks)
 
+    # ------------------------------------------------------ rate-limit answers
+
     def _raise_if_rate_limited(self, response: httpx.Response, kind: str, url: str) -> None:
+        """Start a hold and raise ``RateLimited`` for a rate-limit answer; else return.
+
+        An Archive answer (a Wayback kind) counts when it is a 429, or a 503
+        carrying a ``Retry-After`` header: the Archive 429 policy applies. A
+        429 from a ``LANE_HOSTS`` host on a request of kind ``other`` holds
+        that host. Everything else (a 503 or 403 from a lane host, any status
+        from another host) comes back to the caller as a response.
+        """
         status = response.status_code
-        retry_header = response.headers.get("Retry-After")
-        limited = kind in WAYBACK_KINDS and (
-            status == 429 or (status == 503 and retry_header is not None)
-        )
-        if not limited:
+        if kind in WAYBACK_KINDS:
+            if status == 429 or (status == 503 and response.headers.get("Retry-After") is not None):
+                self._archive_rate_limited(response)
             return
-        wait = parse_retry_after(retry_header, now=_http_date(response.headers.get("Date")))
-        self.after_request(kind, ok=True, retry_after=wait, url=url)
-        target = self._hold_target(kind, url) or host_of(url)
+        if kind == "other" and status == 429 and lane_of_host(url) is not None:
+            self._lane_rate_limited(response, url)
+
+    def _retry_reference(self, response: httpx.Response) -> datetime:
+        """What an HTTP-date ``Retry-After`` is measured against: the response's ``Date``, else now."""
+        served = _http_date(response.headers.get("Date"))
+        return served if served is not None else datetime.fromtimestamp(self._wall_clock(), UTC)
+
+    def _archive_rate_limited(self, response: httpx.Response) -> NoReturn:
+        """The Archive 429 policy (contract section 4.3); always raises ``RateLimited``."""
+        retry = _usable_retry_after(
+            response.headers.get("Retry-After"), self._retry_reference(response)
+        )
+        wall = self._wall_clock()
+        today = _utc_day(wall)
+        with self._lock:
+            record = self._archive_429
+            if record is None or record.get("day") != today:
+                record = {"day": today, "count": 0, "next_default_s": ARCHIVE_429_FIRST_HOLD}
+            count = int(record["count"]) + 1
+            next_default = float(record["next_default_s"])
+            if count >= ARCHIVE_429_STRIKES:
+                hold = max(MIN_RETRY_AFTER, _seconds_to_utc_midnight(wall))
+            elif retry is not None:
+                hold = retry
+            else:
+                hold = next_default
+                next_default = min(2 * next_default, MAX_RETRY_AFTER)
+            self._archive_429 = {"day": today, "count": count, "next_default_s": next_default}
+        self.uplink.record_success()  # the far end answered
+        left = self._apply_hold(ARCHIVE_HOST, min(hold, MAX_RETRY_AFTER))
         raise RateLimited(
-            f"{target} answered HTTP {status}; holding requests for {wait:.0f} s",
-            retry_after=wait,
+            f"{ARCHIVE_HOST} answered HTTP {response.status_code}; "
+            f"holding requests for {left:.0f} s",
+            retry_after=left,
+            host=ARCHIVE_HOST,
+        )
+
+    def _lane_rate_limited(self, response: httpx.Response, url: str) -> NoReturn:
+        """A 429 from a lane host: hold that host (Retry-After, else 900 s) and raise."""
+        retry = _usable_retry_after(
+            response.headers.get("Retry-After"), self._retry_reference(response)
+        )
+        target = _hold_key(host_of(url))
+        self.uplink.record_success()  # the far end answered
+        left = self._apply_hold(target, retry if retry is not None else LANE_429_HOLD)
+        raise RateLimited(
+            f"{target} answered HTTP 429; holding requests for {left:.0f} s",
+            retry_after=left,
             host=target,
         )
+
+
+def _read_archive_429(record: object) -> dict[str, Any] | None:
+    """A saved Archive 429 count as a clean dict, or None when it is missing or unreadable."""
+    if not isinstance(record, Mapping):
+        return None
+    day, count, next_default = (
+        record.get("day"),
+        record.get("count"),
+        record.get("next_default_s"),
+    )
+    if not isinstance(day, str) or len(day) != 10:
+        return None
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return None
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return None
+    if not _finite_number(next_default):
+        return None
+    clamped = min(max(float(next_default), ARCHIVE_429_FIRST_HOLD), MAX_RETRY_AFTER)
+    return {"day": day, "count": count, "next_default_s": clamped}

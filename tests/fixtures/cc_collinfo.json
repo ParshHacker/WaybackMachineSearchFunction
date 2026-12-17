@@ -1,0 +1,14 @@
+[
+  {"id": "CC-MAIN-2026-47", "name": "November 2026 Index", "timegate": "https://index.commoncrawl.org/CC-MAIN-2026-47/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2026-47-index", "from": "2026-11-16T00:00:00", "to": "2026-11-29T00:00:00"},
+  {"id": "CC-MAIN-2013-48", "name": "Winter 2013 Index", "timegate": "https://index.commoncrawl.org/CC-MAIN-2013-48/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2013-48-index"},
+  {"id": "CC-MAIN-2013-20", "name": "Summer 2013 Index", "timegate": "https://index.commoncrawl.org/CC-MAIN-2013-20/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2013-20-index"},
+  {"id": "CC-MAIN-2012", "name": "Index of 2012 ARC files", "timegate": "https://index.commoncrawl.org/CC-MAIN-2012/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2012-index"},
+  {"id": "CC-MAIN-2009-2010", "name": "Index of 2009 - 2010 ARC files", "timegate": "https://index.commoncrawl.org/CC-MAIN-2009-2010/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2009-2010-index"},
+  {"id": "CC-MAIN-2008-2009", "name": "Index of 2008 - 2009 ARC files", "timegate": "https://index.commoncrawl.org/CC-MAIN-2008-2009/", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2008-2009-index"},
+  {"id": "CC-MAIN-2007-99", "name": "An impossible ISO week: dropped by the crawl choice", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2007-99-index"},
+  {"id": "CC-NEWS-2016", "name": "Another id form: dropped by the crawl choice", "cdx-api": "https://index.commoncrawl.org/CC-NEWS-2016-index"},
+  {"id": "CC-MAIN-2011", "name": "Elsewhere: dropped", "cdx-api": "https://index.example.net/CC-MAIN-2011-index"},
+  {"id": "CC-MAIN-2010", "name": "A look-alike host: dropped", "cdx-api": "https://index.commoncrawl.org.example.com/CC-MAIN-2010-index"},
+  {"id": "CC-MAIN-2006", "name": "No cdx-api: dropped"},
+  {"name": "No id: dropped", "cdx-api": "https://index.commoncrawl.org/CC-MAIN-2005-index"}
+]
