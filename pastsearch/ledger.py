@@ -24,9 +24,12 @@ boundary test (``surt.surt_prefix_matches``) are injected, with those two as
 the defaults, imported only when first used. Every key the ledger tests comes
 from that canonicaliser, so a SURT prefix is put through it too when it is
 added (``www`` labels and default ports dropped, query parameters sorted, and
-so on): a prefix copied from another tool in another spelling still matches.
-An entry pastsearch observed because one capture vanished (``observed_vanished``)
-is exact: it covers that URL's key and nothing under it.
+so on): a prefix copied from another tool in another spelling still matches,
+and a urlkey handed to ``is_excluded`` is tested both as given and in that
+canonical form. A prefix written with the Wayback's trailing ``/*`` is read as
+the folder; any other ``*`` is refused. An entry pastsearch observed itself
+(``observed_vanished``, ``observed_403``) is exact: it covers that URL's key
+and nothing under it.
 
 ``is_excluded`` is called for every row by every lane, so the entries are
 loaded once and reloaded only when the file has changed: SQLite's
@@ -83,7 +86,7 @@ from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pastsearch.config import LEDGER_KEY_ENV, MODES
 from pastsearch.util import (
@@ -141,8 +144,10 @@ _MAX_ORIGIN_CHARS = 500
 _SCHEMA_VERSION = 2  # 2: entries.exact
 
 # Reasons whose entries cover their key only (observe_cdx): one capture that
-# vanished says nothing about the rest of the site or folder.
-_EXACT_REASONS = frozenset({"observed_vanished"})
+# vanished says nothing about the rest of the site or folder, and a 403 is also
+# what a firewall, a captive portal or a rate limiter answers, so one 403 for a
+# home page must not exclude (and purge) the whole host.
+_EXACT_REASONS = frozenset({"observed_vanished", "observed_403"})
 
 # A SURT key or prefix: host labels (with commas, a port, an IP) then ")".
 _SURT_RE = re.compile(r"^[a-z0-9_.:\-\[\],]+\)", re.IGNORECASE)
@@ -151,12 +156,26 @@ _SURT_DOMAIN_RE = re.compile(r"^[a-z0-9_\-]+(?:,[a-z0-9_\-]+)*,$", re.IGNORECASE
 _PORT_RE = re.compile(r":[0-9]*$")
 _WHITESPACE_RE = re.compile(r"\s")
 _IPV4_RE = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
-# The path of a Wayback (or Arquivo.pt) replay link whose replayed URL has no
-# scheme: /web/2009/example.com/a. Read only on an archive host, so an ordinary
-# path elsewhere is never taken for a replay.
-_SCHEMELESS_REPLAY_RE = re.compile(
-    r"^/(?:web|wayback|noFrame/replay)/[0-9]{4,14}[a-z_]*/+(?P<rest>[^/?#].*)$", re.IGNORECASE
+# The path of a Wayback (or Arquivo.pt) replay link in any form the archive
+# accepts: /web/<ts>/URL with a timestamp of 1 to 14 digits, a calendar star
+# (/web/2009*/, /web/*/) or flags (id_), no timestamp at all (/web/URL), and
+# /save/URL. The replayed URL may lack its scheme or be percent-encoded. Read
+# only on an archive host, so an ordinary path elsewhere is never taken for a
+# replay.
+_ARCHIVE_REPLAY_RE = re.compile(
+    r"^/(?:(?:web|wayback|noFrame/replay)(?>(?:/(?:[0-9]{1,14}\*?|\*)[a-z_]*)?)|save(?:/_embed)?)"
+    r"/+(?P<rest>[^/?#].*)$",
+    re.IGNORECASE,
 )
+_ENCODED_SCHEME_RE = re.compile(r"^https?%3a", re.IGNORECASE)
+_SCHEME_SLASHES_RE = re.compile(r"^(https?):/*", re.IGNORECASE)
+_CONTROL_CHARS_RE = re.compile(r"[\t\r\n]")
+# How many replay layers are unwrapped before a link counts as excluded: one
+# that is still a replay after this many cannot be shown to be outside every
+# exclusion.
+_MAX_REPLAY_LAYERS = 32
+# The key _keys_for gives a replay nested too deep to read: it matches every entry.
+_TOO_DEEP_KEY = "\x00replay-nested-too-deep"
 # A well-formed urlkey that no real prefix covers, used to ask the matcher
 # whether it can read a new prefix at all.
 _PROBE_KEY = "invalid,probe)/"
@@ -346,29 +365,77 @@ def _prefix_bucket(prefix: str) -> str | None:
     return None
 
 
-def _unwrap_replay(url: str) -> str:
-    """The page a replay link replays (``util.unwrap_archive_url``), also when it has no scheme.
-
-    ``https://web.archive.org/web/2009/example.com/a`` is a form the Wayback
-    Machine accepts and pages link to; the replayed address is then read as
-    ``http://example.com/a``. Only a link on one of ``util.ARCHIVE_HOSTS`` is
-    read that way. Anything else comes back unchanged.
-    """
-    original = unwrap_archive_url(url)
+def _unwrap_once(url: str) -> str | None:
+    """One step of ``_unwrap_replay``: the next address inside ``url``, or None when it is no replay."""
+    try:
+        original = unwrap_archive_url(url)
+    except (IndexError, ValueError):
+        original = url
     if original != url:
         return original
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url
+        return None
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
-        return url
+        return None
     if not host_matches(parts.hostname or "", ARCHIVE_HOSTS):
-        return url
-    found = _SCHEMELESS_REPLAY_RE.match(url.split(parts.netloc, 1)[1])
+        return None
+    path = "/" + url.partition(parts.netloc)[2].lstrip("/")
+    found = _ARCHIVE_REPLAY_RE.match(path)
     if found is None:
-        return url
-    return unwrap_archive_url("http://" + found["rest"])
+        return None
+    rest = found["rest"]
+    if _ENCODED_SCHEME_RE.match(rest):
+        rest = unquote(rest)
+    if _SCHEME_SLASHES_RE.match(rest):
+        return _SCHEME_SLASHES_RE.sub(lambda m: m.group(1).lower() + "://", rest, count=1)
+    return "http://" + rest
+
+
+def _unwrap_replay(url: str) -> str | None:
+    """The page a replay link replays, through every layer; None when nested too deep to read.
+
+    ``util.unwrap_archive_url`` reads the replay forms that carry a 4 to 14
+    digit timestamp and the replayed URL's scheme. On one of
+    ``util.ARCHIVE_HOSTS`` every other form the Wayback Machine accepts is read
+    too: no timestamp (``/web/http://...``), a short one (``/web/2/...``), a
+    calendar star (``/web/2009*/...``, ``/web/*/...``), ``/save/...``, a
+    replayed URL without its scheme (read as ``http://``) or percent-encoded
+    (``http%3A%2F%2F...``), and repeated slashes. Tabs, CR and LF are removed
+    first, as browsers do. A replay of a replay is unwrapped until the address
+    stops changing; one still a replay after ``_MAX_REPLAY_LAYERS`` steps gives
+    None. Anything else comes back unchanged.
+    """
+    current = _CONTROL_CHARS_RE.sub("", url)
+    for _ in range(_MAX_REPLAY_LAYERS):
+        step = _unwrap_once(current)
+        if step is None or step == current:
+            return current
+        current = step
+    return None
+
+
+def _strip_folder_star(text: str) -> str:
+    """A prefix or URL with the Wayback's "everything under" star read; ValueError for any other star.
+
+    ``example.com/private/*`` and ``com,example)/private/*`` mean the folder
+    and all below it, which a prefix ending in ``/`` already says, so the star
+    is dropped. A star anywhere else in the host or path (``*.example.com``,
+    ``/private*``) has no boundary the matcher can test: stored as a literal
+    character it would match nothing, so it is refused. A star in the query
+    is an ordinary character.
+    """
+    head, mark, query = text.partition("?")
+    if "*" not in head:
+        return text
+    if not mark and head.endswith("/*") and head.count("*") == 1:
+        return head[:-1]
+    raise ValueError(
+        f"{text[:200]!r} holds a '*', which a prefix cannot match; for a folder and all "
+        "below it write com,example)/private/ or http://example.com/private/ without the star, "
+        "and for every subdomain write com,example,"
+    )
 
 
 def _surt_host_and_port(host_part: str) -> tuple[str, str]:
@@ -722,14 +789,27 @@ class ExclusionLedger:
         return key.strip().lower() if isinstance(key, str) else ""
 
     def _keys_for(self, url_or_urlkey: object) -> tuple[str, ...]:
-        """The SURT keys to test for a URL or urlkey: the key itself, or the URL's and its replay's."""
+        """The SURT keys to test for a URL or urlkey.
+
+        A urlkey (text that starts with a SURT host and ``)``, whatever its
+        query holds) gives itself as typed and its canonical form, the form
+        stored prefixes take (``com,example,www:80)//a`` is also tested as
+        ``com,example)/a``). A URL gives its key and its replay's.
+        """
         if not isinstance(url_or_urlkey, str) or not url_or_urlkey.strip():
             raise ValueError("expected a non-empty URL or urlkey")
         text = url_or_urlkey.strip()
-        if "://" not in text and not text.startswith("//") and _SURT_RE.match(text):
-            return (text.lower(),)
+        if not text.startswith("//") and _SURT_RE.match(text):
+            given = text.lower()
+            try:
+                canonical = self._canonical_prefix(given)
+            except ValueError:
+                canonical = ""
+            return tuple(dict.fromkeys(key for key in (given, canonical) if key))
         keys = [self._url_key(text)]
         original = _unwrap_replay(text)
+        if original is None:
+            return (_TOO_DEEP_KEY,)
         if original != text:
             keys.append(self._url_key(original))
         found = tuple(dict.fromkeys(key for key in keys if key))
@@ -791,15 +871,18 @@ class ExclusionLedger:
         """The stored form of a prefix: a SURT prefix in canonical form, or a URL's key."""
         if not isinstance(prefix_or_url, str) or not prefix_or_url.strip():
             raise ValueError("prefix must be a non-empty SURT prefix or URL")
-        text = prefix_or_url.strip()
+        text = _strip_folder_star(prefix_or_url.strip())
         prefix = ""
-        if "://" not in text and not text.startswith("//"):
+        if not text.startswith("//"):
             if _SURT_RE.match(text) or _SURT_DOMAIN_RE.match(text):
                 if _WHITESPACE_RE.search(text):
                     raise ValueError("a SURT prefix cannot contain spaces")
                 prefix = self._canonical_prefix(text.lower())
         if not prefix:
-            prefix = self._url_key(_unwrap_replay(text))
+            original = _unwrap_replay(text)
+            if original is None:
+                raise ValueError(f"{text[:200]!r} is a replay nested too deep to read")
+            prefix = self._url_key(original)
             if not prefix:
                 raise ValueError(f"{text[:200]!r} has no usable host")
         # Ask the matcher once now, so a prefix it cannot read never reaches is_excluded.
@@ -810,6 +893,9 @@ class ExclusionLedger:
         return prefix
 
     def _matches(self, snap: _Snapshot, keys: tuple[str, ...], ts: object) -> bool:
+        if _TOO_DEEP_KEY in keys:
+            # A replay nested too deep cannot be shown to be outside any entry in force.
+            return bool(snap.active)
         span: tuple[datetime | None, datetime | None] = (None, None)
         span_read = False
         for key in keys:
@@ -852,7 +938,9 @@ class ExclusionLedger:
         form of the keys (``com,example,www:80)/Foo/`` is stored as
         ``com,example)/foo/``), so it matches the URLs it was written for; a
         domain prefix ending in a ``www`` label, or a host written with dots,
-        is refused. ``from_ts`` and
+        is refused. A trailing ``/*`` (the Wayback's "everything under") is
+        read as the folder; any other ``*`` in the host or path is refused,
+        because stored as a character it would match nothing. ``from_ts`` and
         ``to_ts`` bound the capture times it covers, inclusively: the start of
         ``from_ts``'s period and the end of ``to_ts``'s (``to_ts="2009"`` runs
         to 2009-12-31T23:59:59Z); None leaves that end open. ``reason`` is one
@@ -907,13 +995,13 @@ class ExclusionLedger:
     ) -> int | None:
         """Record what a CDX answer for ``url`` shows about exclusion; the entry id, or None.
 
-        A 403 adds an ``observed_403`` entry, which covers the URL's key and
-        what lies under it, as an operator's prefix does. A 2xx answer with no
-        rows, for a URL whose captures pastsearch held before (``held``: their
-        timestamps, only those inside the range the query covered), adds an
-        ``observed_vanished`` entry, which is exact: it covers that URL's key
+        A 403 adds an ``observed_403`` entry. A 2xx answer with no rows, for a
+        URL whose captures pastsearch held before (``held``: their timestamps,
+        only those inside the range the query covered), adds an
+        ``observed_vanished`` entry. Both are exact: they cover that URL's key
         only, never the rest of the folder or host (one capture that vanished
-        says nothing about its neighbours). Both last for all time and have
+        says nothing about its neighbours, and a 403 may come from a firewall
+        or a rate limiter rather than an exclusion). Both last for all time and have
         the origin ``OBSERVED_ORIGIN``. While such an entry is in force, a
         repeat observation returns its id instead of adding another. Any other
         answer adds nothing. A status that is not an int in 100..599 or a URL
@@ -959,10 +1047,12 @@ class ExclusionLedger:
         (``prefix_fn``), or equals it for an exact entry, and ``ts`` falls in
         its range. ``ts`` None, or a value that is not a readable date, matches
         any range; a ``ts`` known only to the year or month (``"2009"``) is
-        covered when any part of that period is. A replay link (with or
-        without the replayed URL's scheme) is checked as itself and as the page
-        it replays. Text that is neither a urlkey nor a URL with a host raises
-        ``ValueError``.
+        covered when any part of that period is. A replay link, in any form
+        the Wayback Machine accepts (see ``_unwrap_replay``), is checked as
+        itself and as the page it replays; one nested too deep to read counts
+        as excluded while any entry is in force. A urlkey is checked as given
+        and in the canonical form of the stored prefixes. Text that is neither
+        a urlkey nor a URL with a host raises ``ValueError``.
         """
         keys = self._keys_for(url_or_urlkey)
         return self._matches(self._snapshot(), keys, ts)

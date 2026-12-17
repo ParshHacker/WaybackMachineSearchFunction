@@ -1,0 +1,43 @@
+<?xml version='1.0' encoding='UTF-8' ?>
+<RDF xmlns:r="http://www.w3.org/TR/RDF/" xmlns:d="http://purl.org/dc/elements/1.0/" xmlns="http://dmoz.org/rdf/">
+  <Topic r:id="Top/Arts/Music">
+    <catid>101</catid>
+    <link r:resource="http://www.example.com/band/"/>
+  </Topic>
+  <ExternalPage about="http://www.example.com/band/">
+    <d:Title>Bands &amp; Tunes</d:Title>
+    <d:Description>A page about bands &quot;and&quot; tunes, caf&#233; style.</d:Description>
+    <topic>Top/Arts/Music</topic>
+  </ExternalPage>
+  <ExternalPage about="http://example.org/long">
+    <d:Title>Long Notes</d:Title>
+    <d:Description>A description that
+      runs over
+      three lines.</d:Description>
+    <topic>Top/Arts/Music</topic>
+  </ExternalPage>
+  <ExternalPage about="http://example.net/orphan">
+    <d:Title>No Topic Here</d:Title>
+    <d:Description>This page has no topic.</d:Description>
+  </ExternalPage>
+  <Topic r:id="Top/Computers/Software">
+    <catid>202</catid>
+  </Topic>
+  <ExternalPage about="ftp://example.com/files/">
+    <d:Title>File Site</d:Title>
+    <topic>Top/Computers/Software</topic>
+  </ExternalPage>
+  <ExternalPage about="https://web.archive.org/web/20010101000000/http://example.com/old-tool">
+    <d:Title>Old Tool</d:Title>
+    <d:Description>Listed through a replay link.</d:Description>
+    <topic>Top/Computers/Software</topic>
+  </ExternalPage>
+  <ExternalPage about="http://blocked.example.com/page">
+    <d:Title>Blocked Page</d:Title>
+    <topic>Top/Computers/Software</topic>
+  </ExternalPage>
+  <ExternalPage about="http://example.net/no-catid">
+    <d:Title>Unknown Topic Id</d:Title>
+    <topic>Top/Regional/Nowhere</topic>
+  </ExternalPage>
+</RDF>

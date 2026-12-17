@@ -1,0 +1,13 @@
+'''Example Topic''' is a topic used in tests.<ref>{{cite web |url=http://www.example.com/a |title=A [[Link|piped]] title |access-date=2010-05-04}}</ref>
+A repeat with aliases.<ref>{{Cite web|url=http://www.example.com/a|accessdate=2010-05-04}}</ref>
+<ref>{{cite news |url=https://example.org/news |title={{lang|fr|Le titre}} |archive-url=https://web.archive.org/web/20090102030405/https://example.org/news |archive-date=2009-01-02}}</ref>
+<ref>{{Citation |url=not a url |archiveurl=https://web.archive.org/web/20080303000000/http://example.net/gone}}</ref>
+<!-- {{cite web |url=http://hidden.example.com/ |access-date=2011-01-01}} -->
+{{cite web |url=http://example.com/undated |title=No date}}
+{{cite web |url=http://example.com/future |access-date=2016-01-01}}
+{{cite web |url=http://example.com/ancient |access-date=1985-01-01}}
+{{cite book |A positional value |url=http://example.com/book |access-date=2012-07-08}}
+{{citation needed|date=May 2012}}
+{{cite web |url=ftp://example.com/file |access-date=2012-01-01}}
+{{Cite_journal|url=https://web.archive.org/web/20100101000000/http://example.com/wrapped|access-date=2013-02-03}}
+{{refn|{{cite web|url=http://example.com/nested|access-date=2014-04-04}}}}

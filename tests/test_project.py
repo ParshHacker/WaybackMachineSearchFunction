@@ -182,9 +182,17 @@ def test_every_third_party_import_is_a_declared_dependency() -> None:
         re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
         for requirement in project["project"]["dependencies"]
     }
+    # Libraries behind an optional extra may be imported too (lazily, by the module that needs them).
+    optional = {
+        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
+        for extra, requirements in project["project"].get("optional-dependencies", {}).items()
+        if extra != "dev"
+        for requirement in requirements
+    }
     imported = {_DISTRIBUTION_OF.get(name, name).lower() for name in _third_party_imports()}
     assert {"lxml", "idna", "httpx"} <= imported
-    assert imported - declared == set()
+    assert imported - declared - optional == set()
+    assert not optional & declared
 
 
 def test_the_wayback_package_is_not_a_dependency() -> None:
@@ -203,7 +211,16 @@ def test_the_wayback_package_is_not_a_dependency() -> None:
 
 NET_MODULE = "pastsearch/net.py"
 NET_BUILDERS = frozenset({"pastsearch/net.py", "pastsearch/app.py"})
-HTTPX_ALLOWED = frozenset({"pastsearch/net.py", "pastsearch/app.py", "pastsearch/ai/llm.py"})
+# eval/cassette.py only subclasses httpx.BaseTransport to record and replay a model server's
+# answers for the evaluation harness; it builds no client and sends nothing by itself.
+HTTPX_ALLOWED = frozenset(
+    {
+        "pastsearch/net.py",
+        "pastsearch/app.py",
+        "pastsearch/ai/llm.py",
+        "pastsearch/eval/cassette.py",
+    }
+)
 SECOND_STACKS = ("requests", "urllib.request", "http.client", "urllib3", "aiohttp", "wayback")
 
 

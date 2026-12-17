@@ -157,10 +157,15 @@ _AUTHOR_TAG_RE = re.compile(r"author_", re.IGNORECASE)
 _BOOKMARK_SOURCE = "delicious"
 
 _TOP_FIELDS = frozenset({"schema_version", "about", "sources"})
-_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# Used with fullmatch: "$" alone would let a trailing newline through.
+_SOURCE_ID_RE = re.compile(r"[a-z][a-z0-9_]*")
 # An SPDX licence id (or expression-free id such as "CC-BY-SA-4.0"), "custom" or "unknown".
-_LICENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+\-]*$")
-_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_LICENCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+\-]*")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# Licence values that name no licence, compared without regard to case or
+# punctuation ("Unknown.", "N/A"). Each refuses as "unknown" does: a source
+# with one is never redistributable.
+_NOT_A_LICENCE = frozenset({"", "unknown", "none", "noassertion", "tbd", "na"})
 _NOT_ALNUM_RE = re.compile(r"[^a-z0-9]")
 
 Sources = Mapping[str, Mapping[str, Any]]
@@ -192,7 +197,7 @@ def _check_entry(source_id: str, item: object, where: str) -> dict[str, Any]:
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"{label}.name must be non-empty text")
     licence = item["licence"]
-    if not isinstance(licence, str) or not _LICENCE_RE.match(licence):
+    if not isinstance(licence, str) or not _LICENCE_RE.fullmatch(licence):
         raise ValueError(f"{label}.licence must be an SPDX id, 'custom' or 'unknown'")
     url = item["licence_url"]
     if url is not None and (
@@ -206,7 +211,7 @@ def _check_entry(source_id: str, item: object, where: str) -> dict[str, Any]:
         raise ValueError(f"{label}.serve_shared must be true or false")
     checked = item["terms_checked_on"]
     if checked is not None:
-        if not isinstance(checked, str) or not _DATE_RE.match(checked):
+        if not isinstance(checked, str) or not _DATE_RE.fullmatch(checked):
             raise ValueError(f"{label}.terms_checked_on must be null or a YYYY-MM-DD date")
         try:
             date.fromisoformat(checked)
@@ -214,15 +219,36 @@ def _check_entry(source_id: str, item: object, where: str) -> dict[str, Any]:
             raise ValueError(f"{label}.terms_checked_on is not a real date") from None
     if not isinstance(item["notes"], str):
         raise ValueError(f"{label}.notes must be text")
-    if item["redistributable"] == "yes" and licence == "unknown":
+    if item["redistributable"] == "yes" and _no_licence(licence):
         raise ValueError(f"{label}.redistributable cannot be 'yes' while the licence is unknown")
     return {name: item[name] for name in SOURCE_FIELDS}
 
 
+def _no_licence(licence: object) -> bool:
+    """True when ``licence`` names no licence: not text, or ``_NOT_A_LICENCE`` in any spelling."""
+    return not isinstance(licence, str) or _norm_key(licence) in _NOT_A_LICENCE
+
+
+class _RepeatedKey(ValueError):
+    pass
+
+
+def _refuse_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json.loads`` object hook: a key written twice in one object is a mistake, not an override."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _RepeatedKey(f"the key {key!r} appears twice in one object")
+        out[key] = value
+    return out
+
+
 def _parse_sources(text: str, where: str) -> dict[str, dict[str, Any]]:
-    """The validated ``sources`` mapping of a manifest document."""
+    """The validated ``sources`` mapping of a manifest document; a repeated key at any level refuses."""
     try:
-        document = json.loads(text)
+        document = json.loads(text, object_pairs_hook=_refuse_repeats)
+    except _RepeatedKey as exc:
+        raise ValueError(f"{where}: {exc}") from None
     except json.JSONDecodeError as exc:
         raise ValueError(f"{where} is not valid JSON: {exc.msg} (line {exc.lineno})") from None
     if not isinstance(document, dict):
@@ -238,7 +264,7 @@ def _parse_sources(text: str, where: str) -> dict[str, dict[str, Any]]:
         raise ValueError(f"{where}: sources must be a non-empty object of source id to entry")
     out: dict[str, dict[str, Any]] = {}
     for source_id, item in sources.items():
-        if not _SOURCE_ID_RE.match(source_id):
+        if not _SOURCE_ID_RE.fullmatch(source_id):
             raise ValueError(
                 f"{where}: source id {source_id!r} must be lower-case letters, digits or _"
             )
@@ -252,9 +278,11 @@ def load_sources(path: str | PathLike[str] | None = None) -> dict[str, dict[str,
     ``path`` None reads the manifest packaged with pastsearch
     (``pastsearch/data/sources.json``, through ``importlib.resources``).
     Each entry has exactly the fields in ``SOURCE_FIELDS``. A file that is not
-    JSON, an unknown or missing field, a value of the wrong type or a
-    redistributable source with an unknown licence raises ``ValueError``
-    naming the field; a missing file raises ``FileNotFoundError``.
+    JSON, a key written twice in one object (a second entry for a source, a
+    field given twice), an unknown or missing field, a value of the wrong type
+    or a redistributable source whose licence names none ("unknown", "none",
+    "NOASSERTION", ... in any case) raises ``ValueError`` naming the field; a
+    missing file raises ``FileNotFoundError``.
     """
     if path is None:
         text = (
@@ -287,7 +315,8 @@ def _entry(source_id: str, sources: Sources | None) -> Mapping[str, Any] | None:
 def redistributable(source_id: str, sources: Sources | None = None) -> bool:
     """True only when rows from ``source_id`` may leave the machine in an export.
 
-    That needs ``redistributable: "yes"`` and a known licence. An unknown
+    That needs ``redistributable: "yes"`` and a known licence: "unknown",
+    "none", "NOASSERTION", "TBD" and "n/a" name none, in any case. An unknown
     source id is refused (False). ``sources`` None means the packaged
     manifest. A ``source_id`` that is not text raises ``ValueError``.
     """
@@ -296,12 +325,7 @@ def redistributable(source_id: str, sources: Sources | None = None) -> bool:
     item = _entry(source_id, sources)
     if item is None:
         return False
-    licence = item.get("licence")
-    return (
-        item.get("redistributable") == "yes"
-        and isinstance(licence, str)
-        and licence not in ("", "unknown")
-    )
+    return item.get("redistributable") == "yes" and not _no_licence(item.get("licence"))
 
 
 def serve_shared_allowed(source_id: str, sources: Sources | None = None) -> bool:
@@ -347,20 +371,27 @@ def _field(row: object, name: str) -> object:
 def _row_sources(row: object) -> list[str] | None:
     """Every source id a row carries; None when any is missing or odd.
 
-    That is the row's source, every lane in its ``lanes``, the lane named in
-    its ``lane`` (a ``models.Hit`` or ``Hit.to_dict()``), and ``delicious``
+    That is every ``source`` and ``source_id`` the row carries (a page dict
+    merged with an evidence row holds both, and both must be allowed), on the
+    row and on its ``page``; every lane in its ``lanes``; the lane named in
+    its ``lane`` (a ``models.Hit`` or ``Hit.to_dict()``); and ``delicious``
     when it holds a field only Delicious fills in (``n_users``, or an
     ``evidence_basis`` of ``bookmark``). A Hit object is read through its
     ``page``, which holds the source and lanes.
     """
     page = None if isinstance(row, Mapping) else getattr(row, "page", None)
     holder = row if page is None else page
-    source = _field(holder, "source")
-    if source is None:
-        source = _field(holder, "source_id")
-    if not isinstance(source, str) or not source:
+    names: list[str] = []
+    for carrier in (row,) if page is None else (page, row):
+        for key in ("source", "source_id"):
+            value = _field(carrier, key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                return None
+            names.append(value)
+    if not names:
         return None
-    names = [source]
     lanes = _field(holder, "lanes")
     if lanes is not None:
         if isinstance(lanes, (str, bytes)) or not isinstance(lanes, Iterable):
@@ -385,9 +416,10 @@ def gate[Row](rows: Iterable[Row], context: str, sources: Sources | None = None)
     ``context`` is ``"export"`` (needs a redistributable source),
     ``"serve_shared"`` (needs ``serve_shared: true``) or ``"serve_local"``
     (everything passes). A row is a mapping or an object (a ``Page``, a
-    ``models.Hit``, read through its ``page``); its source is ``source`` (else
-    ``source_id``). In export and shared serving a row with a missing or
-    unknown source is dropped, and so is a row if any lane named in its
+    ``models.Hit``, read through its ``page``); its sources are its ``source``
+    and its ``source_id``, every one present. In export and shared serving a
+    row with no source, or any unknown or refused one, is dropped, and so is a
+    row if any lane named in its
     ``lanes`` or its ``lane`` is not allowed, because a row may carry fields
     from every lane that found it. A row holding a Delicious-only field
     (``n_users``, or ``evidence_basis`` ``"bookmark"``) counts as a Delicious

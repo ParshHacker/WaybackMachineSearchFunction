@@ -16,8 +16,11 @@ This module must never:
 * call a model, or take text from one. Coverage is written only by code, from
   what the request actually did;
 * state absence as non-existence. When nothing was found the statement says
-  ``ABSENCE_SENTENCE``, and a reason, note or description that says something
-  "did not exist" or "never existed" is refused with ``ValueError``;
+  ``ABSENCE_SENTENCE``, and a reason, note, description or version that uses
+  the word "exist" in any form ("did not exist", "None existed",
+  "non-existent") or says "nobody wrote", "there was no" or "was absent" is
+  refused with ``ValueError``. The check is a net for code-written text, not
+  a proof that no text says it some other way;
 * touch the network or the disk. The record holds the caller's own arguments;
   it goes back to that caller, and this module never stores it.
 """
@@ -77,6 +80,8 @@ ABSENCE_SENTENCE = (
     "No evidence was found in the sources searched. That is not evidence that none existed."
 )
 EVIDENCE_THIN = "evidence_thin"
+# What render_coverage says in place of ABSENCE_SENTENCE when no lane was searched.
+_NO_SOURCE_LINE = "No source was searched."
 NO_OUTCOME_REASON = "no outcome was recorded"
 INTERNAL_REASON = "internal error"
 MAX_TEXT_CHARS = 300
@@ -85,10 +90,14 @@ _LANE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}")
 _KIND_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 # A freshness key with this prefix may hold one level of counts (by_reason, by_origin).
 _BREAKDOWN_PREFIX = "by_"
-# Wording that states absence as non-existence: "did not exist", "didn't exist",
-# "never existed", "does not even exist", "no longer exists", "non-existent".
+# Wording that states absence as non-existence. Coverage text never needs the
+# word "exist" at all ("did not exist", "None existed", "non existent",
+# "inexistente", "had no existence"), so any word holding the stem is refused,
+# and so are a few other ways of saying nothing was there. This is a net for
+# code-written text, not a proof: ABSENCE_SENTENCE is added by render_coverage
+# and never passes through it.
 _NON_EXISTENCE_RE = re.compile(
-    r"(?:\b(?:not|never|no\s+longer)|n['\u2019]t)(?:\s+\w+)?\s+exist|\bnon-?existen",
+    r"exist|\bnobody\s+wrote\b|\bthere\s+(?:was|were)\s+no\b|\b(?:was|were)\s+absent\b",
     re.IGNORECASE,
 )
 
@@ -392,13 +401,19 @@ def _skip_for(exc: PastsearchError) -> tuple[str, str, int | None]:
     status = _STATUS_OF_KIND.get(kind, "error")
     if isinstance(exc, RateLimited):
         retry = _lenient_retry(exc.retry_after)
-        who = exc.host or "the source"
         left = f"; about {retry} s left" if retry is not None else ""
-        return status, f"{who} asked for a pause{left}", retry
+        reason = _reason_or(
+            f"{exc.host or 'the source'} asked for a pause{left}",
+            f"the source asked for a pause{left}",
+        )
+        return status, reason, retry
     if isinstance(exc, Offline):
         return status, "nothing was sent", None
     if isinstance(exc, CapExceeded):
-        return status, f"at most {exc.cap} archive requests per answer", None
+        reason = _reason_or(
+            f"at most {exc.cap} archive requests per answer", "the request cap was reached"
+        )
+        return status, reason, None
     if isinstance(exc, NetError):
         if exc.timed_out:
             return status, "no answer within the time limit", None
@@ -414,6 +429,36 @@ def _skip_for(exc: PastsearchError) -> tuple[str, str, int | None]:
             text = kind.replace("_", " ")
         return status, text, _lenient_retry(getattr(exc, "retry_after_s", None))
     return status, INTERNAL_REASON, None
+
+
+def _keep_partial_hits(entry: LaneEntry, timer: LaneTimer) -> None:
+    """Record the hits a ``timed`` block counted before an error stopped it.
+
+    A lane that gathered results page by page keeps them when a later page
+    fails, so the record must count them too (the lane then reads "partly
+    searched") instead of saying it found nothing. Only a whole number above
+    0 counts; a bad window is left out rather than raised from an error path.
+    """
+    hits = timer.hits
+    if isinstance(hits, bool) or not isinstance(hits, int) or hits <= 0:
+        return
+    try:
+        entry.searched(hits, window=timer.window)
+    except ValueError:
+        entry.searched(hits)
+
+
+def _reason_or(text: str, fallback: str) -> str:
+    """``text`` when it passes the reason checks, else the fixed ``fallback``.
+
+    A reason built from an exception's fields (a host name, a cap) must never
+    make the skip itself raise: the upstream condition would be lost and the
+    error reported as the caller's fault.
+    """
+    try:
+        return _clean_text(text, "reason")
+    except ValueError:
+        return fallback
 
 
 def _lenient_retry(value: object) -> int | None:
@@ -481,7 +526,10 @@ class Coverage:
         When an error pastsearch raises on purpose (``PastsearchError``)
         escapes the block, the lane gets the matching skip and the exception
         is swallowed, so the code after the block runs and whatever the block
-        was computing stays None: ``Offline`` gives ``skipped_offline``,
+        was computing stays None. Hits the block already set on the timer
+        (a whole number above 0) are kept, so a lane that gathered results
+        before a later page failed reads "partly searched" with them:
+        ``Offline`` gives ``skipped_offline``,
         ``CapExceeded`` ``skipped_cap``, ``RateLimited`` ``upstream_cooldown``
         (with ``retry_after_s``), a ``NetError`` that timed out ``timeout``,
         and any other ``pastsearch.net`` error ``error``. Another module's
@@ -491,8 +539,10 @@ class Coverage:
         ``ValueError`` for the caller's bad input) marks the lane ``error``
         with the reason ``INTERNAL_REASON`` and is raised again; an interrupt
         such as ``KeyboardInterrupt`` passes through untouched. An exception's
-        own text never reaches the record. A bad ``hits``, ``window`` or skip
-        raises ``ValueError`` when the block ends.
+        own text never reaches the record, and a reason built from its fields
+        (a host name) that fails the text checks becomes fixed text, so the
+        skip itself never raises. A bad ``hits``, ``window`` or skip raises
+        ``ValueError`` when the block ends normally.
         """
         entry = self.lane(name)
         timer = LaneTimer()
@@ -501,6 +551,7 @@ class Coverage:
             yield timer
         except PastsearchError as exc:
             status, reason, retry = _skip_for(exc)
+            _keep_partial_hits(entry, timer)
             entry.skipped(status, reason, ms=self._elapsed_ms(started), retry_after_s=retry)
             return
         except Exception:
@@ -740,8 +791,9 @@ def _hits_text(n: int) -> str:
     return "1 hit" if n == 1 else f"{n} hits"
 
 
-def _lane_lines(lanes: object) -> tuple[list[str], int]:
-    """The 'Searched', 'Partly searched' and 'Not searched' lines, and the total of hits."""
+def _lane_lines(lanes: object) -> tuple[list[str], int, bool]:
+    """The 'Searched', 'Partly searched' and 'Not searched' lines, the total of hits, and
+    whether any lane was searched at all (fully or partly)."""
     if lanes is None:
         lanes = {}
     if not isinstance(lanes, Mapping):
@@ -772,14 +824,14 @@ def _lane_lines(lanes: object) -> tuple[list[str], int]:
             not_searched.append(f"{name} ({why})")
     lines: list[str] = []
     if not (searched or partly or not_searched):
-        lines.append("No source was searched.")
+        lines.append(_NO_SOURCE_LINE)
     if searched:
         lines.append("Searched: " + "; ".join(searched) + ".")
     if partly:
         lines.append("Partly searched: " + "; ".join(partly) + ".")
     if not_searched:
         lines.append("Not searched: " + "; ".join(not_searched) + ".")
-    return lines, total
+    return lines, total, bool(searched or partly)
 
 
 def _remote_line(remote: object) -> str | None:
@@ -841,7 +893,9 @@ def _exclusions_line(exclusions: object) -> str | None:
         fresh = ", ".join(parts) or "freshness unknown"
     else:
         raise ValueError("exclusions freshness must be text, a mapping or None")
-    return f"Exclusion ledger: version {_one_line(str(version))}, {fresh}."
+    shown_version = _one_line(str(version))
+    _refuse_non_existence(shown_version, "exclusions version")
+    return f"Exclusion ledger: version {shown_version}, {fresh}."
 
 
 def _note_lines(notes: object) -> list[str]:
@@ -872,24 +926,29 @@ def render_coverage(cov: Mapping[str, Any], lang: str = "en") -> str:
 
     In order: what was searched (with hits and the window each lane covered),
     what was partly searched and what was not searched, each with its status
-    and reason; the period covered; ``ABSENCE_SENTENCE`` when no lane found
-    anything (or ``No source was searched.`` first when there were no lanes);
-    the remote requests used and left undone; the exclusion ledger's version
-    and freshness; then the notes, ``evidence_thin`` first. Lanes are listed by
+    and reason; the period asked about (each lane's own window, shown beside
+    it, says what that lane covered); ``ABSENCE_SENTENCE`` when a lane was
+    searched and none found anything, or ``No source was searched.`` when no
+    lane was searched at all (first, when there were no lanes); the remote
+    requests used and left undone; the exclusion ledger's version and
+    freshness; then the notes, ``evidence_thin`` first. Lanes are listed by
     name, so the same record always gives the same text. Absence is never
-    stated as non-existence: a record whose text says something "did not
-    exist" is refused. Only English is written today; any other ``lang`` (a
-    string) falls back to English. Anything that is not a coverage record
-    raises ``ValueError``.
+    stated as non-existence: a record whose text (a reason, a note, a window,
+    the exclusions version or freshness) uses the word "exist" is refused.
+    Only English is written today; any other ``lang`` (a string) falls back
+    to English. Anything that is not a coverage record raises ``ValueError``.
     """
     if not isinstance(lang, str):
         raise ValueError(f"lang must be a language code, got {lang!r}")
     if not isinstance(cov, Mapping):
         raise ValueError(f"expected a coverage record (a mapping), got {type(cov).__name__}")
-    lines, total = _lane_lines(cov.get("lanes"))
+    lines, total, any_searched = _lane_lines(cov.get("lanes"))
     period = _read_span(cov.get("window"), "window")
-    lines.append(f"Period covered: {period or 'any date (no period was set)'}.")
-    if total == 0:
+    lines.append(f"Period asked about: {period or 'any date (no period was set)'}.")
+    if not any_searched:
+        if _NO_SOURCE_LINE not in lines:
+            lines.append(_NO_SOURCE_LINE)
+    elif total == 0:
         lines.append(ABSENCE_SENTENCE)
     for line in (_remote_line(cov.get("remote")), _exclusions_line(cov.get("exclusions"))):
         if line is not None:

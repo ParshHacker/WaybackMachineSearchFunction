@@ -31,6 +31,11 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.17",
 ]
+# Optional: the local claim checker (pastsearch/ai/verify.py) loads these only when asked.
+check = [
+    "torch",
+    "transformers",
+]
 
 [project.scripts]
 pastsearch = "pastsearch.cli:main"
@@ -44,6 +49,8 @@ include = ["pastsearch", "pastsearch.*"]
 # Data files shipped inside the package (read with importlib.resources).
 [tool.setuptools.package-data]
 "pastsearch.data" = ["*.json"]
+"pastsearch.ai" = ["profiles/*.yaml"]
+"pastsearch.topicindex" = ["sql/*.sql"]
 
 [tool.ruff]
 line-length = 100

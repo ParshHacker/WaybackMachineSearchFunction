@@ -173,12 +173,21 @@ class _Window:
     day: str = ""
     day_count: int = 0
 
-    def admit(self, now: float, day: str, per_minute: int, per_day: int) -> tuple[bool, int]:
-        """Count one call at ``now`` if the limits allow it: ``(allowed, retry_after_s)``."""
+    def admit(
+        self, now: float, day: str, per_minute: int, per_day: int, day_now: float | None = None
+    ) -> tuple[bool, int]:
+        """Count one call at ``now`` if the limits allow it: ``(allowed, retry_after_s)``.
+
+        ``day`` is the UTC day the call counts on and ``day_now`` the instant it
+        was read from (``now`` when None), for the wait until that day ends.
+        """
         if self.recent and self.recent[-1] > now:
-            # The clock stepped back: forget calls "from the future" rather than
+            # The clock stepped back: move the calls "from the future" back by the
+            # size of the step, so the newest one counts as made now. Forgetting
+            # them would refill the minute; keeping them where they were would
             # lock the caller out for the size of the step.
-            self.recent = deque(t for t in self.recent if t <= now)
+            step = self.recent[-1] - now
+            self.recent = deque(t - step for t in self.recent)
         cutoff = now - WINDOW_SECONDS
         while self.recent and self.recent[0] <= cutoff:
             self.recent.popleft()
@@ -192,7 +201,7 @@ class _Window:
             wait = self.recent[len(self.recent) - per_minute] + WINDOW_SECONDS - now
         if per_day and self.day_count >= per_day:
             refused = True
-            wait = max(wait, _seconds_to_midnight(now))
+            wait = max(wait, _seconds_to_midnight(now if day_now is None else day_now))
         if refused:
             return False, max(1, math.ceil(wait - 1e-9))
         if per_minute:
@@ -261,6 +270,8 @@ class KeyStore:
         self._previous_ip_key: bytes | None = None
         self._previous_windows: dict[bytes, _Window] = {}
         self._rotated_at = 0.0
+        # The latest clock reading check_limits has seen: its UTC day is the limit day.
+        self._limit_high_water = float("-inf")
 
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,19 +416,31 @@ class KeyStore:
         like ``meter``'s. A ``token_info`` that is not a TokenInfo or None, a
         ``client_ip`` that is not text or None, or a bad route raise
         ValueError.
+
+        A clock that steps back (an NTP correction, a restored snapshot) can
+        only delay a caller, never refill the limits: the calls of the last
+        minute move back with the step (so the wait is at most a minute), and
+        the limit day is that of the latest time seen, so stepping back across
+        UTC midnight does not reopen the earlier day.
         """
         _check_token_info(token_info)
         _check_client_ip(client_ip)
         self._check_route(route)
         per_minute, per_day = self._limits_for(token_info)
         now = self._now()
-        day = _utc_day(now)
         with self._limit_lock:
-            self._rotate_ip_key(day, now)
+            # The limit day never goes back: after a clock step back across UTC
+            # midnight the calls still count on the later day, so the step
+            # cannot hand out a second allowance (the usage day of ``meter``
+            # keeps the wall clock).
+            self._limit_high_water = max(self._limit_high_water, now)
+            day_now = self._limit_high_water
+            day = _utc_day(day_now)
+            self._rotate_ip_key(day, day_now)
             if per_minute == 0 and per_day == 0:
                 return True, 0  # unlimited: nothing to remember
             window = self._window_for(token_info, client_ip)
-            return window.admit(now, day, per_minute, per_day)
+            return window.admit(now, day, per_minute, per_day, day_now)
 
     def anonymous_id(self, client_ip: str | None) -> str:
         """Today's pseudonym for the IP prefix of ``client_ip``: 64 hex digits.
@@ -432,7 +455,11 @@ class KeyStore:
         _check_client_ip(client_ip)
         now = self._now()
         with self._limit_lock:
-            self._rotate_ip_key(_utc_day(now), now)
+            # The same never-backward day as check_limits, so the two never undo
+            # each other's key rotation after a clock step back.
+            self._limit_high_water = max(self._limit_high_water, now)
+            day_now = self._limit_high_water
+            self._rotate_ip_key(_utc_day(day_now), day_now)
             return self._pseudonym(client_ip).hex()
 
     def _limits_for(self, token_info: TokenInfo | None) -> tuple[int, int]:

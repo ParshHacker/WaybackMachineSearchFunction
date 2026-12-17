@@ -178,7 +178,7 @@ def test_a_replay_link_is_keyed_as_itself_not_unwrapped() -> None:
         "",
         "   ",
         "http://",
-        "http:///path",
+        "http:///",  # three slashes are read as two (Fable review truth-14), so: no host
         "mailto:someone@example.com",
         "ftp://example.com/file",
         "javascript:void(0)",

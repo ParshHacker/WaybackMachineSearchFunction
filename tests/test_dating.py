@@ -131,11 +131,17 @@ def test_a_dateline_later_than_the_capture_day_is_u() -> None:
 
 
 def test_a_dateline_is_compared_by_day() -> None:
-    # Written on the day of the capture, whatever the hour the page gives.
+    # Written on the day of the capture: a date-only dateline is no conflict.
     assert period_label("2009-06-15", "20090615000001", *WINDOW) == "P1"
-    assert period_label("2009-06-15T23:00:00Z", "20090615010000", *WINDOW) == "P1"
-    # 2009-06-16T01:00+05:00 is 2009-06-15T20:00 UTC: the same UTC day.
-    assert period_label("2009-06-16T01:00:00+05:00", "20090615010000", *WINDOW) == "P1"
+    # A time with no zone could be in any zone, so it is read by its day too.
+    assert period_label("2009-06-15T23:00:00", "20090615010000", *WINDOW) == "P1"
+    # A zoned instant is compared as an instant (Fable review truth-18): written
+    # 22 hours after the copy was made is U, written before it is P1.
+    assert period_label("2009-06-15T23:00:00Z", "20090615010000", *WINDOW) == "U"
+    assert period_label("2009-06-15T00:30:00Z", "20090615010000", *WINDOW) == "P1"
+    # 2009-06-16T01:00+05:00 is 2009-06-15T20:00 UTC: after a 01:00 copy, before a 21:00 one.
+    assert period_label("2009-06-16T01:00:00+05:00", "20090615010000", *WINDOW) == "U"
+    assert period_label("2009-06-16T01:00:00+05:00", "20090615210000", *WINDOW) == "P1"
     # A partial dateline that starts on or before the capture's day is no conflict.
     assert period_label("2009-06", "20090601000000", *WINDOW) == "P1"
 

@@ -21,12 +21,18 @@ carry that key so it joins to the CDX (DESIGN.md section 3.1):
 
 The rules of ``urlkey_guess``
     The scheme is not part of the key. Tabs, CR and LF are removed and the URL
-    is trimmed; the fragment and any user name and password are dropped. The
+    is trimmed; ``http:/example.com`` and ``http:///example.com`` are read as
+    ``http://example.com``, as browsers and the Wayback Machine read them; the
+    fragment and any user name and password are dropped. The
     host is lower-cased, its labels reversed and joined with commas, and a
     leading ``www.``, ``www2.``, ... is dropped. A default port is dropped and
     any other port is kept (``com,example:8080)/``). An empty path is ``/``.
-    The query parameters are sorted, as whole ``name=value`` strings in byte
-    order. Only ``http`` and ``https`` URLs (or URLs with no scheme, read as
+    The query parameters are sorted as the Archive's published canonicaliser
+    sorts them: each is split at its first ``=`` and the (name, value) pairs
+    are ordered in byte order, a parameter with no ``=`` before the same name
+    with a value, so ``a=1&a2=2`` and ``page=2&page.size=10`` keep that order
+    (a whole-string sort would put ``a2=2`` first, since ``2`` sorts below
+    ``=``). Only ``http`` and ``https`` URLs (or URLs with no scheme, read as
     http) are keyed; anything else raises ``ValueError``.
 
 Rules the Archive's canonicaliser may not share (each is one named constant)
@@ -62,7 +68,9 @@ Rules the Archive's canonicaliser may not share (each is one named constant)
     - ``NORMALISE_NUMERIC_IPV4``: a host that reads as an IPv4 address in any
       legal spelling (``3221225985``, ``0xC0.0.2.1``, octal ``0300.0.2.1``) is
       written as a dotted quad, and ``REVERSE_IP_HOSTS`` (off) leaves an
-      address unreversed (``192.0.2.1)/``). IPv6 hosts keep their brackets.
+      address unreversed (``192.0.2.1)/``). The ``www`` label is dropped
+      before the address test, so ``www.192.0.2.1`` keys as ``192.0.2.1``
+      does. IPv6 hosts keep their brackets.
     - ``IDNA_HOSTS``: a non-ASCII host is written in punycode (IDNA 2008 with
       UTS #46 mapping), not percent-escaped.
     - ``CLEAN_HOST_DOTS``: leading and trailing dots of the host are removed and
@@ -90,6 +98,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -123,7 +132,9 @@ __all__ = [
 
 # Bump whenever any rule below changes: every manifest names the canonicaliser
 # that made its urlkey_guess column, and the test fixture names it too.
-CANONICALISER_VERSION = "pastsearch-surt/1"
+# 2: "http:/host" read as "http://host"; "www." dropped before the IPv4 test;
+#    query parameters sorted as (name, value) pairs.
+CANONICALISER_VERSION = "pastsearch-surt/2"
 
 # --------------------------------------------- rules the Archive may not share
 # Each is read when a key is made, so a test (or a later fix) changes it here,
@@ -160,6 +171,7 @@ SESSION_ID_PARAM_RE = re.compile(
 
 _WEB_SCHEMES = frozenset({"http", "https"})
 _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*)://", re.IGNORECASE)
+_WEB_SCHEME_SLASHES_RE = re.compile(r"^(https?):/+", re.IGNORECASE)
 # "host:port" with no scheme: the colon is followed by digits and then the end
 # of the authority. Anything else after "name:" is a scheme without "//".
 _HOST_PORT_RE = re.compile(r"^[a-z0-9.\-_\[\]]+:[0-9]*(?:[/?#]|$)", re.IGNORECASE)
@@ -270,6 +282,11 @@ def _canonical_host(raw: str) -> tuple[str, bool]:
     labels = host.split(".")
     if not all(_LABEL_RE.match(label) for label in labels):
         raise ValueError(f"not a host name: {raw!r}")
+    # The www label goes first, so "www.192.0.2.1" and "192.0.2.1" get one key.
+    match = WWW_PREFIX_RE.match(host)
+    if match and match.end() < len(host):
+        host = host[match.end() :]
+        labels = host.split(".")
     if NORMALISE_NUMERIC_IPV4:
         # Only a legal IPv4 spelling is an address; "08.0.2.1" (8 is no octal digit) is a name.
         address = _numeric_ipv4(host)
@@ -279,9 +296,6 @@ def _canonical_host(raw: str) -> tuple[str, bool]:
         address = None
     if address is not None:
         return (",".join(reversed(address.split("."))) if REVERSE_IP_HOSTS else address), True
-    match = WWW_PREFIX_RE.match(host)
-    if match and match.end() < len(host):
-        host = host[match.end() :]
     return ",".join(reversed(host.split("."))), False
 
 
@@ -352,12 +366,16 @@ def _canonical_query(raw: str) -> str:
         params = [param.lower() for param in params]
     if STRIP_SESSION_IDS:
         params = [param for param in params if not SESSION_ID_PARAM_RE.fullmatch(param)]
-    return _fix_escape_case("&".join(sorted(params)))
+    # [M] (name, value) pairs split at the first "=", as the published canonicaliser
+    # sorts them; check against a held CDX row whose query has names "a" and "a2".
+    return _fix_escape_case("&".join(sorted(params, key=lambda param: tuple(param.split("=", 1)))))
 
 
 def _split(url: str) -> tuple[str, str, str, str, str]:
     """(scheme, host, port, path, query) of a URL, with the fragment and user info gone."""
     text = re.sub(r"[\t\r\n]", "", url).strip()
+    # "http:/example.com" (or three slashes) is http://example.com to a browser, not host "http".
+    text = _WEB_SCHEME_SLASHES_RE.sub(lambda m: m.group(1).lower() + "://", text, count=1)
     scheme_match = _SCHEME_RE.match(text)
     if scheme_match:
         scheme = scheme_match.group(1).lower()
@@ -429,10 +447,16 @@ def urlkey_from_cdx(row: Mapping[str, Any] | Sequence[Any]) -> str:
     returned exactly as given, even when ``urlkey_guess`` would spell it
     differently: the Archive's key is the join key.
 
+    A sequence must have been fetched with the urlkey as its first field (the
+    default field list); a row asked for with another field list has none.
+
     Raises ``ValueError`` when there is no urlkey: an unsplit line of text
     (split it first), a missing or empty field, a value that is not a string
-    or that holds whitespace (a mis-split line), or the header row of
-    ``output=json`` (whose first field is the word ``urlkey``).
+    or that holds whitespace (a mis-split line), the header row of
+    ``output=json`` (whose first field is the word ``urlkey``), or a value
+    that is not shaped like a urlkey (a SURT host, then ``)``, then nothing or
+    a path starting with ``/``): a timestamp, a URL or another header word.
+    The shape is checked, never the spelling.
     """
     if isinstance(row, (str, bytes, bytearray)):
         raise ValueError("a CDX row is a mapping or a split line, not text: split the line first")
@@ -453,6 +477,12 @@ def urlkey_from_cdx(row: Mapping[str, Any] | Sequence[Any]) -> str:
         raise ValueError(f"a urlkey never holds whitespace; was the line split right? {value!r}")
     if value == "urlkey":
         raise ValueError("this is the header row of output=json, not a capture")
+    host_part, paren, rest = value.partition(")")
+    if not paren or not host_part or "/" in host_part or (rest and not rest.startswith("/")):
+        raise ValueError(
+            "the first field is not a urlkey (a SURT host, ')' and a path); "
+            "fetch the row with urlkey as its first field"
+        )
     return value
 
 
@@ -481,8 +511,11 @@ def surt_prefix_matches(prefix: str, urlkey: str) -> bool:
       ``com,example)/foo/bar`` and ``com,example)/foo?x=1`` but never
       ``com,example)/foobar`` or ``com,example)/foo.html``. The two spellings
       mean the same, because the canonicaliser keys the folder ``/foo/`` as
-      ``/foo``. A prefix holding ``?`` matches the same query, or one that
-      goes on at an ``&``.
+      ``/foo``. A prefix holding ``?`` matches the same path exactly, with a
+      query that holds every ``name=value`` pair of the prefix's query, in
+      any order and with any others beside them: ``/view?id=7`` covers
+      ``/view?id=7&page=2`` and ``/view?action=print&id=7`` (keys sort their
+      parameters, so order says nothing), but never ``/view?id=77``.
 
     Raises ``ValueError`` for an empty or non-string argument, a prefix in none
     of those forms (a URL, a bare ``com,example``), or a urlkey with no ``)``.
@@ -509,7 +542,13 @@ def surt_prefix_matches(prefix: str, urlkey: str) -> bool:
     if prefix_rest in ("", "/"):
         return True
     if "?" in prefix_rest:
-        return rest == prefix_rest or rest.startswith(prefix_rest + "&")
+        prefix_path, _, prefix_query = prefix_rest.partition("?")
+        key_path, _, key_query = rest.partition("?")
+        if key_path != prefix_path:
+            return False
+        held = Counter(param for param in key_query.split("&") if param)
+        wanted = Counter(param for param in prefix_query.split("&") if param)
+        return all(held[param] >= count for param, count in wanted.items())
     stem = prefix_rest.rstrip("/") or "/"
     return rest == stem or rest.startswith(stem + "/") or rest.startswith(stem + "?")
 

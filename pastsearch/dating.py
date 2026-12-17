@@ -39,6 +39,11 @@ Choices where the design is silent (each picks the weaker label)
       capture, and a capture no earlier than the dateline's day. For exact
       captures, day datelines and whole-day windows exactly one cell is left,
       and the label is the table's.
+    - A dateline that carries a time of day and an explicit zone (``Z`` or an
+      offset) is that instant: later than the capture by any amount gives U,
+      and a mid-day window bound places it by its own instant. Any other
+      dateline (a date, or a time with no zone, whose zone is unknown) is read
+      by its whole UTC day, so a page dated the day of its capture is never U.
 
 What this module must never do: call a model, touch the network or the disk,
 read the clock, raise on a page's own dates (bad page dates give U), or
@@ -47,6 +52,7 @@ present a later capture as period evidence.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -157,6 +163,13 @@ _EVIDENCE_FIELDS: dict[str, str] = {"first_bookmarked": "bookmark", "url_date": 
 
 _Span = tuple[datetime, datetime]
 
+# An ISO-8601 instant with a time of day and an explicit zone ("Z" or an offset).
+_ZONED_INSTANT_RE = re.compile(
+    r"\s*[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?"
+    r"\s*(?:Z|[+-][0-9]{2}(?::?[0-9]{2})?)\s*",
+    re.IGNORECASE,
+)
+
 
 # ------------------------------------------------------------------ helpers
 
@@ -188,6 +201,19 @@ def _day_span(value: object) -> _Span | None:
 
 def _end_of_day(when: datetime) -> datetime:
     return when.replace(hour=23, minute=59, second=59, microsecond=0)
+
+
+def _is_zoned_instant(value: object) -> bool:
+    """True for a dateline that names its own instant: a time of day with an explicit zone.
+
+    ``2009-06-15T20:00:00Z``, ``2009-06-16T01:00:00+05:00`` and an aware
+    ``datetime`` are; a date, a month, a year, a 14-digit timestamp and a time
+    with no zone (whose zone is unknown, so it may lie on either side of a
+    UTC midnight) are not.
+    """
+    if isinstance(value, datetime):
+        return value.utcoffset() is not None
+    return isinstance(value, str) and _ZONED_INSTANT_RE.fullmatch(value) is not None
 
 
 def _window(window_from: DateLike, window_to: DateLike) -> tuple[datetime | None, datetime | None]:
@@ -321,9 +347,11 @@ def period_label(
     end (upper) of its period, and an upper bound at exactly midnight UTC means
     that whole day, as in ``util.in_window``. Times are compared to the second.
 
-    A dateline is read by its UTC day (or the month or year it names). First
-    rule: a dateline later than the end of the capture's day, or a dateline or
-    capture that is present but unreadable, gives "U". A missing capture gives
+    A dateline is read by its UTC day (or the month or year it names), unless
+    it carries a time of day with an explicit zone, when it is that instant.
+    First rule: a dateline later than the end of the capture's day (for an
+    instant: later than the capture), or a dateline or capture that is present
+    but unreadable, gives "U". A missing capture gives
     "U" too. Otherwise the label is the design's table cell; a date that could
     fall in more than one cell gets the weakest of them.
 
@@ -340,8 +368,10 @@ def period_label(
         return "U"
     dated: _Span | None = None
     if not _blank(dateline):
-        dated = _day_span(dateline)
-        if dated is None or dated[0] > _end_of_day(capture[1]):
+        zoned = _is_zoned_instant(dateline)
+        dated = _span(dateline) if zoned else _day_span(dateline)
+        latest = capture[1] if zoned else _end_of_day(capture[1])
+        if dated is None or dated[0] > latest:
             return "U"
 
     labels: list[PeriodLabel] = []

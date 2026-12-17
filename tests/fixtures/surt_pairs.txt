@@ -1,4 +1,4 @@
-# url -> urlkey pairs for pastsearch.surt.urlkey_guess (CANONICALISER_VERSION "pastsearch-surt/1").
+# url -> urlkey pairs for pastsearch.surt.urlkey_guess (CANONICALISER_VERSION "pastsearch-surt/2").
 #
 # DERIVED FROM DOCUMENTED BEHAVIOUR, NOT RECORDED FROM THE LIVE SERVICE.
 # Every key below was written by hand from the publicly documented behaviour of
@@ -21,6 +21,10 @@ https://example.com/                                    com,example)/
 HTTP://example.com/                                     com,example)/
 example.com/                                            com,example)/
 //example.com/                                          com,example)/
+http:/example.com/private/a                             com,example)/private/a
+HTTPS:/Example.com                                      com,example)/
+http:///example.com/                                    com,example)/
+https:////example.com/a                                 com,example)/a
 
 # rule: host-case
 http://EXAMPLE.COM/                                     com,example)/
@@ -72,6 +76,9 @@ http://example.com//a///b                               com,example)/a/b
 # rule: query-order
 http://example.com/p?b=2&a=1                            com,example)/p?a=1&b=2
 http://example.com/p?a=2&b&a=1                          com,example)/p?a=1&a=2&b
+http://example.com/?a2=2&a=1                            com,example)/?a=1&a2=2
+http://example.com/p?page.size=10&page=2                com,example)/p?page=2&page.size=10
+http://example.com/p?a=1&a                              com,example)/p?a&a=1
 
 # rule: query-empty (uncertain)
 http://example.com/p?                                   com,example)/p
@@ -112,6 +119,7 @@ http://192.0.2.1:8080/x                                 192.0.2.1:8080)/x
 http://3221225985/                                      192.0.2.1)/
 http://0xC0.0x00.0x02.0x01/                             192.0.2.1)/
 http://0300.0.2.1/                                      192.0.2.1)/
+http://www.192.0.2.1/                                   192.0.2.1)/
 http://[2001:DB8::1]/                                   [2001:db8::1])/
 
 # rule: idna (uncertain)

@@ -15,18 +15,26 @@ pastsearch runs in one of two modes (DESIGN section 2, invariant 6), named by
 
 A server configured as "local" still serves a request in "local" mode only
 when that request carries no proxy header and either presents the operator's
-own token, or comes from a loopback address and was addressed to this machine
-by name (a ``Host`` of ``localhost`` or a loopback address, and no ``Origin``
-or a loopback one) (``request_mode``). Anything that arrived through a reverse
-proxy is "shared", so a proxy in front of 127.0.0.1 can never turn a public
-deployment into a local one, and a web page the operator visits cannot reach
-local mode through the operator's browser (DNS rebinding sends its own name as
-``Host``; a cross-site request carries its own ``Origin``).
+own token, or (only while no access token is configured at all) comes from a
+loopback address and was addressed to this machine by name: a ``Host`` of
+``localhost`` or a loopback address, no ``Origin`` or a loopback one, no
+``Referer`` or a loopback one, and no ``Sec-Fetch-Site`` other than
+``same-origin`` or ``none`` (``request_mode``). A request that names a proxy
+in a header is "shared", and a web page the operator visits cannot reach local
+mode through the operator's browser: DNS rebinding sends its own name as
+``Host``, a cross-site POST carries its own ``Origin``, and a cross-site GET
+(an image, a script, a link, a redirect) is marked by ``Sec-Fetch-Site`` or a
+foreign ``Referer``.
 
-Known limit: a plain TCP tunnel (``ssh -R``, socat, a stream proxy) adds no
-header, so a remote caller who also sends ``Host: 127.0.0.1`` through it looks
-exactly like the operator. Such a deployment must run in "shared" mode or set
-a token; the M1a decision that a loopback bind needs no token rests on this.
+Known limit: a proxy that adds no header cannot be told from the operator.
+That covers plain TCP tunnels (``ssh -R``, socat, a stream proxy) and HTTP
+reverse proxies too: nginx with ``proxy_pass http://127.0.0.1:8000`` sends no
+forwarding header by default and rewrites ``Host`` to the upstream, so its
+callers arrive from 127.0.0.1 with ``Host: 127.0.0.1:8000``. Such a
+deployment must run in "shared" mode, or configure a token: once any token
+exists (``tokens_configured``, or ``cfg.require_token``), "local" needs the
+operator's own token and a loopback address alone gives "shared". The M1a
+decision that a loopback bind needs no token rests on this.
 
 This module works on plain values (a ``Config``, a header mapping or list of
 pairs, a client address and a boolean) so it can be used by the HTTP routes,
@@ -81,6 +89,12 @@ FORWARDING_HEADERS: tuple[str, ...] = (
     "true-client-ip",
     "cf-connecting-ip",
     "fastly-client-ip",
+    "x-forwarded",
+    "forwarded-for",
+    "x-envoy-external-address",
+    "x-original-host",
+    "cdn-loop",
+    "x-azure-clientip",
 )
 _FORWARDING_PREFIX = "x-forwarded-"
 _FORWARDING_SET = frozenset(FORWARDING_HEADERS)
@@ -90,6 +104,10 @@ _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 _PORT_RE = re.compile(r":[0-9]{1,5}")
 # An Origin header: scheme and authority only (RFC 6454), no user info or path.
 _ORIGIN_RE = re.compile(r"https?://([^/?#@\s]+)", re.IGNORECASE)
+# A Referer header: an absolute URL; its authority (no user info) is what counts.
+_REFERER_RE = re.compile(r"https?://([^/?#@\s]+)(?:[/?#]\S*)?", re.IGNORECASE)
+# Sec-Fetch-Site values that mean the request did not come from another site.
+_SAME_SITE_FETCH = frozenset({"same-origin", "none"})
 
 PUBLIC_BIND_PROBLEM = "a public bind requires a token"
 LOCAL_BIND_PROBLEM = "local mode on a non-loopback bind requires a token"
@@ -168,7 +186,8 @@ def is_loopback_client(client_host: str | None) -> bool:
     if client_host is None:
         return False
     if not isinstance(client_host, str):
-        raise ValueError(f"client_host must be text or None, got {client_host!r}")
+        # The type only: the value may be an address (Starlette's (host, port) pair).
+        raise ValueError(f"client_host must be text or None, got a {type(client_host).__name__}")
     host = client_host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
@@ -190,32 +209,41 @@ def _header_items(headers: Mapping[Any, Any] | Iterable[Any]) -> list[tuple[str,
     ``headers`` is a mapping of name to value (a dict, Starlette's ``Headers``)
     or an iterable of ``(name, value)`` pairs (an ASGI scope's raw headers).
     Names and values may be text or bytes (bytes are read as latin-1, as HTTP
-    does); a value that is neither comes back as None.
+    does); a value that is neither comes back as None. Error messages name
+    the fault and the type only, never a value: headers carry tokens.
     """
     if headers is None or isinstance(headers, str | bytes):
         raise ValueError(
-            f"headers must be a mapping or a list of (name, value) pairs, got {headers!r}"
+            "headers must be a mapping or a list of (name, value) pairs, "
+            f"got a {type(headers).__name__}"
         )
     if isinstance(headers, Mapping):
         raw: list[tuple[Any, Any]] = list(headers.items())
     else:
         try:
             items = list(headers)
-        except TypeError as exc:
+        except TypeError:
             raise ValueError(
-                f"headers must be a mapping or a list of pairs, got {headers!r}"
-            ) from exc
+                f"headers must be a mapping or a list of pairs, got a {type(headers).__name__}"
+            ) from None
         raw = []
         for item in items:
-            if not isinstance(item, tuple | list) or len(item) != 2:
-                raise ValueError(f"a header must be a (name, value) pair, got {item!r}")
+            if not isinstance(item, tuple | list):
+                raise ValueError(
+                    f"a header must be a (name, value) pair, got a {type(item).__name__}"
+                )
+            if len(item) != 2:
+                raise ValueError(
+                    f"a header must be a (name, value) pair, got a {type(item).__name__} "
+                    f"of {len(item)}"
+                )
             raw.append((item[0], item[1]))
     pairs: list[tuple[str, str | None]] = []
     for name, value in raw:
         if isinstance(name, bytes):
             name = name.decode("latin-1")
         if not isinstance(name, str):
-            raise ValueError(f"a header name must be text or bytes, got {name!r}")
+            raise ValueError(f"a header name must be text or bytes, got a {type(name).__name__}")
         if isinstance(value, bytes):
             value = value.decode("latin-1")
         pairs.append((name.strip().lower(), value if isinstance(value, str) else None))
@@ -239,19 +267,29 @@ def _loopback_authority(authority: str) -> bool:
 
 
 def _addressed_to_loopback(pairs: list[tuple[str, str | None]]) -> bool:
-    """True when every ``Host`` names this machine and every ``Origin`` is absent or this machine.
+    """True when the request names this machine and nothing marks it as sent from another site.
 
-    No ``Host`` at all counts as this machine (HTTP/1.0 sends none, and DNS
-    rebinding always sends one). ``Origin: null`` and any value that cannot be
-    read count as foreign.
+    Every ``Host`` must name this machine, every ``Origin`` and ``Referer``
+    must be absent or this machine, and every ``Sec-Fetch-Site`` must be
+    absent, ``same-origin`` or ``none`` (typed by the operator). No ``Host``
+    at all counts as this machine (HTTP/1.0 sends none, and DNS rebinding
+    always sends one). ``Origin: null`` and any value that cannot be read
+    count as foreign. A browser sends no ``Origin`` on a cross-site GET (an
+    image, a script, a link, a redirect), so ``Sec-Fetch-Site`` and
+    ``Referer`` are what mark one.
     """
     for name, value in pairs:
         if name == "host" and (value is None or not _loopback_authority(value)):
             return False
-        if name == "origin":
-            found = _ORIGIN_RE.fullmatch(value.strip()) if value is not None else None
+        if name in ("origin", "referer"):
+            pattern = _ORIGIN_RE if name == "origin" else _REFERER_RE
+            found = pattern.fullmatch(value.strip()) if value is not None else None
             if found is None or not _loopback_authority(found.group(1)):
                 return False
+        if name == "sec-fetch-site" and (
+            value is None or value.strip().lower() not in _SAME_SITE_FETCH
+        ):
+            return False
     return True
 
 
@@ -273,6 +311,8 @@ def request_mode(
     headers: Mapping[Any, Any] | Iterable[Any],
     client_host: str | None,
     is_operator: bool,
+    *,
+    tokens_configured: bool = False,
 ) -> str:
     """The mode this one request is served in: "local" or "shared".
 
@@ -283,25 +323,36 @@ def request_mode(
       even an empty one;
     - either ``is_operator`` is True, meaning the request presented the
       operator's own token (checked by the caller, for example with
-      ``KeyStore.authenticate``), or ``client_host`` is a loopback address
-      (``is_loopback_client``) and the request was addressed to this machine:
-      every ``Host`` header is ``localhost`` or a loopback address (any port),
-      and every ``Origin`` header, if there is one, is too.
+      ``KeyStore.authenticate``), or no access token is configured at all
+      (``tokens_configured`` False and ``cfg.require_token`` not True),
+      ``client_host`` is a loopback address (``is_loopback_client``) and the
+      request was addressed to this machine: every ``Host`` header is
+      ``localhost`` or a loopback address (any port), every ``Origin`` and
+      ``Referer`` header, if there is one, is too, and every
+      ``Sec-Fetch-Site`` header is ``same-origin`` or ``none``.
 
     In every other case it is "shared". A missing ``client_host`` counts as not
     loopback; a missing ``Host`` counts as this machine. The operator may
     therefore use local mode from another machine on their own network with
-    their token, anything arriving through a proxy is shared, and a page in
-    the operator's browser (DNS rebinding, a cross-site form) is shared
-    without the token. ``cfg`` is a ``Config`` or anything with a ``mode``
-    attribute. An unknown ``cfg.mode``, headers of the wrong shape, a
-    ``client_host`` that is neither text nor None, or an ``is_operator`` that
-    is not a bool raise ValueError.
+    their token, anything that names a proxy in a header is shared, a page in
+    the operator's browser (DNS rebinding, a cross-site form, image or link)
+    is shared without the token, and once any token exists (an issued one
+    included) only the operator's token gives local mode, because a proxy
+    that adds no header cannot be told from a loopback caller.
+    ``tokens_configured`` is ``KeyStore.tokens_configured()``; it defaults to
+    False for callers that predate it, and ``cfg.require_token`` True counts
+    as a token configured (``check_startup`` refuses it otherwise). ``cfg`` is
+    a ``Config`` or anything with a ``mode`` attribute. An unknown
+    ``cfg.mode``, headers of the wrong shape, a ``client_host`` that is
+    neither text nor None, or an ``is_operator`` or ``tokens_configured``
+    that is not a bool raise ValueError.
     """
     configured = getattr(cfg, "mode", None)
     capabilities(configured)  # refuses an unknown mode
     if not isinstance(is_operator, bool):
         raise ValueError(f"is_operator must be True or False, got {is_operator!r}")
+    if not isinstance(tokens_configured, bool):
+        raise ValueError(f"tokens_configured must be True or False, got {tokens_configured!r}")
     pairs = _header_items(headers)  # read first: bad headers raise in any mode
     proxied = has_forwarding_headers(pairs)
     loopback = is_loopback_client(client_host)
@@ -309,6 +360,8 @@ def request_mode(
         return SHARED
     if is_operator:
         return LOCAL
+    if tokens_configured or getattr(cfg, "require_token", False) is True:
+        return SHARED
     return LOCAL if loopback and _addressed_to_loopback(pairs) else SHARED
 
 
