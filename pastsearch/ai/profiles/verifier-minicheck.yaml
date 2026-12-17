@@ -1,0 +1,133 @@
+# Example profile. Numbers are not measured on any machine.
+#
+# The entailment verifier: MiniCheck-Flan-T5-Large, run in process on the CPU,
+# so it has no endpoint and no context numbers. Its accuracy on archived web
+# pages is unmeasured; the gold set's unsupported_rate measures it.
+
+profile_version: 1
+profile_id: verifier-minicheck
+role: verifier
+family: flan-t5
+served_model_name: lytang/MiniCheck-Flan-T5-Large
+location: local
+modalities:
+  - text
+known_quirks: []
+fallback_profile_id: null
+
+weights:
+  repo: lytang/MiniCheck-Flan-T5-Large
+  revision: null
+  quantization: null
+  size_bytes: null
+  publisher_verified: false
+  requires_trust_remote_code: false
+
+licence:
+  id: MIT
+  obligations: []
+
+endpoint:
+  base_url: null
+  api_dialect: chat_completions
+  api_key_env: null
+  retirement_date: null
+  connect_timeout_s: 5.0
+  read_timeout_s: 120.0
+
+engine:
+  name: minicheck
+  version: null
+  offload_plan: null
+  launch_args: []
+  vram_required_bytes: null
+  ram_required_bytes: null
+
+context:
+  window_advertised: null
+  window_configured: null
+  effective_measured: null
+  measured_on: null
+  evidence_budget_tokens: null
+  max_passages: 40
+  passage_token_limit: 800
+  compaction_trigger_tokens: null
+  max_output_tokens: null
+  reasoning_reserve_tokens: 0
+  token_count_method: ratio
+  chars_per_token: 3.5
+
+template:
+  source: null
+  system_role_support: true
+  stop_sequences: []
+
+tools:
+  mode: none
+  parser: null
+  strict: false
+  parallel_calls: false
+  tool_choice_supported: false
+  empty_tool_call_policy: retry_once
+  max_tool_rounds: 4
+  max_searches: 3
+  arguments_as: string
+
+reasoning:
+  always_on: false
+  must_echo: false
+  control_values: {}
+  output_field_name: null
+
+structured_output: none
+
+cache:
+  kind: null
+  prefix_match_unit: null
+  enable_flags: []
+  prefix_cache_verified: false
+  warmup: false
+  static_prefix_layout: true
+
+sampling: {}
+
+citation:
+  mode: ids
+  exact_quote_check: true
+  verifier_profile_id: null
+  max_unsupported_rate: null
+  abstain_rule: null
+
+policy:
+  answer_from_evidence_only: true
+  prior_knowledge_policy: forbid
+
+remote:
+  allow_remote_evidence: false
+  provider: null
+  provider_terms_checked_on: null
+  provider_no_retention: false
+
+measured_speed:
+  prefill_tok_s_8k: null
+  prefill_tok_s_32k: null
+  prefill_tok_s_128k: null
+  decode_tok_s: null
+  time_to_first_token_s: null
+  hardware: null
+  date: null
+
+price_per_million:
+  input: null
+  cached_input: null
+  output: null
+  source: null
+  date: null
+
+eval_scores:
+  answer_accuracy: null
+  citation_precision: null
+  citation_recall: null
+  unsupported_rate: null
+  date_fidelity: null
+  run_date: null

@@ -1,0 +1,139 @@
+# Example profile. Numbers are not measured on any machine.
+#
+# A remote librarian slot behind an OpenAI-compatible endpoint. It is refused on
+# purpose: a remote model is allowed only in local mode, after the operator opts
+# in (remote.allow_remote_evidence), checks the provider's terms
+# (remote.provider_terms_checked_on) and confirms the provider keeps nothing
+# (remote.provider_no_retention). The key comes from the environment variable
+# named in endpoint.api_key_env, never from this file. Point the slot at an
+# interface, not a hosted model id that may be retired: set served_model_name,
+# and endpoint.retirement_date when the provider announces one.
+
+profile_version: 1
+profile_id: remote-example
+role: librarian
+family: example
+served_model_name: example-model
+location: remote
+modalities:
+  - text
+known_quirks:
+  - an example slot; replace the endpoint, model name and terms before use
+fallback_profile_id: local-24gb-qwen3.8-27b
+
+weights:
+  repo: null
+  revision: null
+  quantization: null
+  size_bytes: null
+  publisher_verified: false
+  requires_trust_remote_code: false
+
+licence:
+  id: null
+  obligations: []
+
+endpoint:
+  base_url: https://api.example.com/v1
+  api_dialect: chat_completions
+  api_key_env: PASTSEARCH_REMOTE_API_KEY
+  retirement_date: null
+  connect_timeout_s: 5.0
+  read_timeout_s: 120.0
+
+engine:
+  name: null
+  version: null
+  offload_plan: null
+  launch_args: []
+  vram_required_bytes: null
+  ram_required_bytes: null
+
+context:
+  window_advertised: null
+  window_configured: 65536
+  effective_measured: null
+  measured_on: null
+  evidence_budget_tokens: 40000
+  max_passages: 40
+  passage_token_limit: 800
+  compaction_trigger_tokens: null
+  max_output_tokens: 4096
+  reasoning_reserve_tokens: 8192
+  token_count_method: ratio
+  chars_per_token: 3.5
+
+template:
+  source: null
+  system_role_support: true
+  stop_sequences: []
+
+tools:
+  mode: native
+  parser: null
+  strict: false
+  parallel_calls: false
+  tool_choice_supported: false
+  empty_tool_call_policy: retry_once
+  max_tool_rounds: 4
+  max_searches: 3
+  arguments_as: string
+
+reasoning:
+  always_on: false
+  must_echo: false
+  control_values: {}
+  output_field_name: null
+
+structured_output: json_schema
+
+cache:
+  kind: null
+  prefix_match_unit: null
+  enable_flags: []
+  prefix_cache_verified: false
+  warmup: false
+  static_prefix_layout: true
+
+sampling: {}
+
+citation:
+  mode: ids
+  exact_quote_check: true
+  verifier_profile_id: verifier-minicheck
+  max_unsupported_rate: null
+  abstain_rule: null
+
+policy:
+  answer_from_evidence_only: true
+  prior_knowledge_policy: forbid
+
+remote:
+  allow_remote_evidence: false
+  provider: null
+  provider_terms_checked_on: null
+  provider_no_retention: false
+
+measured_speed:
+  prefill_tok_s_8k: null
+  prefill_tok_s_32k: null
+  prefill_tok_s_128k: null
+  decode_tok_s: null
+  time_to_first_token_s: null
+  hardware: null
+  date: null
+
+price_per_million:
+  input: null
+  cached_input: null
+  output: null
+  source: null
+  date: null
+
+eval_scores:
+  answer_accuracy: null
+  citation_precision: null
+  citation_recall: null
+  unsupported_rate: null
+  date_fidelity: null
+  run_date: null

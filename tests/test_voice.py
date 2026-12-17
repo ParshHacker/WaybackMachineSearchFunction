@@ -30,7 +30,8 @@ CASES: list[tuple[str, str, str]] = [
     ("geocities", "http://www.geocities.com/Athens/Acropolis/", "geocities.com"),
     ("geocities", "http://www.geocities.com/index.html", "geocities.com"),
     ("geocities", "http://uk.geocities.com/exampleuser/", "uk.geocities.com/exampleuser"),
-    ("geocities", "http://www.oocities.org/athens/1234/", "oocities.org/athens/1234"),
+    # a mirror keys as the page it copies (Fable review truth-04)
+    ("geocities", "http://www.oocities.org/athens/1234/", "geocities.com/athens/1234"),
     ("geocities", "http://www.geocities.co.jp/Playtown/1234/", "geocities.co.jp/playtown/1234"),
     ("fortunecity", "http://www.fortunecity.com/lavender/rampart/123/",
      "fortunecity.com/lavender/rampart/123"),
@@ -213,8 +214,12 @@ def test_voice_kind_from_the_url(url: str, kind: str) -> None:
         ("http://www.example.com/", {"dir_paths": ["Top/Arts/Music"]}, "unknown"),
         ("http://www.example.com/", {"dir_paths": []}, "unknown"),
         ("http://www.example.com/", {"title": "Example Daily News"}, "unknown"),
-        # a directory listing is more specific than the platform
+        # a directory listing never overrides a personal address (Fable review
+        # truth-03): DMOZ filed fan pages under topical folders; only the card's
+        # own voice_kind can
         ("http://www.geocities.com/Athens/1234/", {"dir_paths": ["Top/Business/Small"]},
+         "personal"),
+        ("http://www.geocities.com/Athens/1234/", {"voice_kind": "organisation"},
          "organisation"),
         ("http://www.example.com/", None, "unknown"),
     ],
@@ -309,10 +314,16 @@ def test_an_unknown_withdrawal_source_is_refused(source: object) -> None:
         visibility({"url": PERSONAL, "withdrawn": True, "withdrawal_source": source}, "shared")
 
 
-@pytest.mark.parametrize("kind", ["organisation", "media", "unknown"])
-def test_only_personal_voices_are_hidden_when_withdrawn(kind: str) -> None:
+@pytest.mark.parametrize("kind", ["organisation", "media"])
+def test_organisation_and_media_voices_are_not_hidden_when_withdrawn(kind: str) -> None:
     record = {"url": PERSONAL, "voice_kind": kind, "withdrawn": True}
     assert visibility(record, "shared") == ("visible", "")
+
+
+def test_a_record_kind_of_unknown_falls_back_to_the_address() -> None:
+    # Fable review truth-01: "unknown" says nothing, so the address decides.
+    record = {"url": PERSONAL, "voice_kind": "unknown", "withdrawn": True}
+    assert visibility(record, "shared") == ("hidden", WITHDRAWN_REASON)
 
 
 def test_a_voice_that_was_not_withdrawn_is_visible() -> None:
@@ -324,12 +335,17 @@ def test_a_voice_that_was_not_withdrawn_is_visible() -> None:
 
 def test_the_kind_comes_from_the_record_then_the_url_and_card() -> None:
     assert visibility({"voice_kind": "personal", "withdrawn": 1}, "shared")[0] == "hidden"
-    assert visibility({"url": "http://www.example.com/", "withdrawn": True}, "shared")[0] == (
+    # An explicit withdrawal of unknown kind hides (Fable review truth-01); an
+    # inferred one does not, and a card that names an organisation shows it.
+    custom = {"url": "http://www.example.com/", "withdrawn": True}
+    assert visibility(custom, "shared")[0] == "hidden"
+    assert visibility({**custom, "withdrawal_source": "inferred"}, "shared")[0] == "visible"
+    assert visibility({**custom, "card": {"voice_kind": "organisation"}}, "shared")[0] == (
         "visible"
     )
     with_card = {"url": "http://www.example.com/", "card": {"voice_kind": "personal"}}
     assert visibility({**with_card, "withdrawn": True}, "shared")[0] == "hidden"
-    assert visibility({"withdrawn": True}, "shared") == ("visible", "")  # nothing says personal
+    assert visibility({"withdrawn": True}, "shared") == ("hidden", WITHDRAWN_REASON)
 
 
 def test_every_answer_is_one_of_the_three_visibilities() -> None:

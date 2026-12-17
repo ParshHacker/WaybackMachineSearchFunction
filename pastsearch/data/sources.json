@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "about": "What each source's rows may be used for. Read by pastsearch/licences.py. Facts come from research/BRIEF_CORRECTIONS.md and design/DESIGN.md (2026-12-15); terms_checked_on stays null until a person has read the source's terms themselves. 'unknown' always refuses.",
+  "about": "What each source's rows may be used for. Read by pastsearch/licences.py. Facts come from research/BRIEF_CORRECTIONS.md and design/DESIGN.md (2026-12-15); terms_checked_on stays null until a person has read the source's terms themselves, and no gate reads it yet. 'unknown' always refuses. commercial_ok is recorded for people; no gate reads it yet.",
   "sources": {
     "live": {
       "name": "Live web (pages fetched from their own sites)",
@@ -30,7 +30,7 @@
       "commercial_ok": "unknown",
       "serve_shared": true,
       "terms_checked_on": null,
-      "notes": "Governed by the Internet Archive's Terms of Use, which the research could not read (the page did not render). An Archive post of 2014-12-30 says use of the collections is limited to noninfringing or fair use. Pointers and replay links send people to the Archive; exports wait until the terms are read. Page bodies belong to their authors."
+      "notes": "Governed by the Internet Archive's Terms of Use, which the research could not read (the page did not render). An Archive post of 2014-12-30 says use of the collections is limited to noninfringing or fair use; that post is not the current wording of the terms. Pointers and replay links send people to the Archive; exports wait until the terms are read. Page bodies belong to their authors."
     },
     "commoncrawl": {
       "name": "Common Crawl",
@@ -87,10 +87,10 @@
       "licence": "CC-BY-SA-4.0",
       "licence_url": "https://dumps.wikimedia.org/legal.html",
       "redistributable": "yes",
-      "commercial_ok": "yes",
+      "commercial_ok": "unknown",
       "serve_shared": true,
       "terms_checked_on": null,
-      "notes": "Article text is CC BY-SA 4.0 (and GFDL): attribute, and carry CC BY-SA 4.0 if any text is included. The licence of the SQL tables is not stated, so only link facts (URL, article, dump date) are exported, never article text."
+      "notes": "CC BY-SA 4.0 (and GFDL) is the licence of the article text, not a licence stated for the link tables: dumps.wikimedia.org/legal.html states none for the SQL tables. Exported rows carry CC BY-SA 4.0 because the research says to attribute and to use it if any text is carried; only link facts (URL, article, dump date) are exported, never article text. Commercial use of the link tables is not stated."
     },
     "searxng": {
       "name": "SearXNG metasearch (run by the operator)",

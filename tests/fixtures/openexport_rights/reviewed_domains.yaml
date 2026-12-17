@@ -1,0 +1,8 @@
+schema_version: 1
+domains:
+  - host: www.example.org
+    path_prefix: /garden
+    licence_url: https://creativecommons.org/licenses/by-sa/4.0/legalcode
+    valid_from: 2004-01-01
+    valid_to: 2012-12-31
+    reviewed_on: 2026-12-01

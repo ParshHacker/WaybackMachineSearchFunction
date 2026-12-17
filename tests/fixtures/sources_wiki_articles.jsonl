@@ -1,0 +1,9 @@
+{"wiki": "enwiki", "page_id": 100, "title": "Example_Topic", "revid": 5, "timestamp": "2015-06-01T12:00:00Z", "wikitext": "{{cite web|url=http://example.com/b|access-date=2010-01-01}} {{cite web|url=http://example.com/a|access-date=2011-02-03}} {{cite web|url=http://example.com/a|access-date=2011-02-03}} {{cite web|url=http://example.com/late|access-date=2015-06-02}}"}
+{"wiki": "enwiki", "page_id": 12345, "title": "Held Out", "revid": 6, "timestamp": "2014-01-01T00:00:00Z", "wikitext": "{{cite web|url=http://example.com/gold|access-date=2012-01-01}}"}
+
+{"wiki": "dewiki", "page_id": 12345, "title": "Zur\u00fcckgehalten", "revid": 7, "timestamp": null, "wikitext": "{{cite web|url=http://example.org/de|access-date=2013-03-03}}"}
+{"page_id": 200, "title": "No Wiki Field", "revid": null, "wikitext": "{{cite web|url=http://blocked.example.com/x|access-date=2012-02-02}} {{cite web|url=http://example.net/kept|access-date=2012-02-02}}"}
+{"wiki": "enwiki", "page_id": 300, "title": "No Text"}
+{"wiki": "enwiki", "page_id": "abc", "title": "Bad Id", "wikitext": ""}
+{"wiki": "EN", "page_id": 301, "title": "Bad Wiki", "wikitext": ""}
+not json at all

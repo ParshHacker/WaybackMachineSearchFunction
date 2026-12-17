@@ -413,7 +413,11 @@ def test_a_clock_that_steps_back_never_locks_a_caller_out(ks: KeyStore, clock: F
     _at(clock, T0 + 3000)
     ks.check_limits(info, None, ROUTE)
     ks.check_limits(info, None, ROUTE)
-    _at(clock, T0)  # an hour earlier: the calls "from the future" are forgotten
+    # 50 minutes earlier: the two calls move back with the step (Fable review
+    # gates-17), so they still count, but the wait is a minute, not 50.
+    _at(clock, T0)
+    assert ks.check_limits(info, None, ROUTE) == (False, 60)
+    _at(clock, T0 + 60)
     allowed, wait = ks.check_limits(info, None, ROUTE)
     assert allowed is True and wait == 0
 

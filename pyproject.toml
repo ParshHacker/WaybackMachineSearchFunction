@@ -45,6 +45,8 @@ include = ["pastsearch", "pastsearch.*"]
 # Data files shipped inside the package (read with importlib.resources).
 [tool.setuptools.package-data]
 "pastsearch.data" = ["*.json"]
+"pastsearch.ai" = ["profiles/*.yaml"]
+"pastsearch.topicindex" = ["sql/*.sql"]
 
 [tool.ruff]
 line-length = 100

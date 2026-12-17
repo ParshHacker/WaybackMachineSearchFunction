@@ -218,13 +218,15 @@ def test_text_that_states_non_existence_is_refused_everywhere(cov: Coverage, tex
 @pytest.mark.parametrize(
     "text",
     [
-        "existing Delicious bookmarks only",
+        "Delicious bookmarks held here only",
         "not found in the lanes searched",
-        ABSENCE_SENTENCE,
-        "the existence of a page is not shown by a hit",
+        "a hit shows only that a page was online by then",
+        "there was a cap of 6 archive requests",
     ],
 )
 def test_neutral_text_about_existence_is_accepted(cov: Coverage, text: str) -> None:
+    # Coverage text never needs the word "exist" (Fable review truth-08): any
+    # word holding it is refused, so neutral text says what was or was not found.
     cov.note("population", text)
     assert {"kind": "population", "text": text} in cov.to_dict()["notes"]
 
@@ -314,13 +316,15 @@ def test_timed_turns_each_net_exception_into_its_skip_and_swallows_it(
 
     result: list[str] | None = None
     with cov.timed("wayback") as timer:
-        timer.hits = 9  # never reported: the lane did not finish
+        # Hits counted before the error are kept (Fable review truth-09): a lane
+        # that gathered them keeps its results, so the record counts them too.
+        timer.hits = 9
         result = search()
     assert result is None  # the caller carries on with nothing
     lane = lane_dict(cov, "wayback")
     assert lane["status"] == status
     assert lane["ms"] == 500
-    assert lane["hits"] is None
+    assert lane["hits"] == 9
     assert lane["retry_after_s"] == retry
     assert lane["reason"]
     assert str(exc) not in lane["reason"]
@@ -646,7 +650,7 @@ def test_render_a_full_record(clock: FakeClock) -> None:
             "Partly searched: commoncrawl (2 hits, then timed out: no answer within the time limit).",
             "Not searched: delicious (not enabled: licence: research only); "
             "wayback (offline: nothing was sent).",
-            "Period covered: 1999 to 2005.",
+            "Period asked about: 1999 to 2005.",
             "Remote requests: 4 used, 2 left undone (CDX lookup for example.com; replay of example.org/).",
             "Exclusion ledger: version 3, origin operator, updated 2026-12-01.",
             "Evidence is thin: only 1 record found in the sources searched counts as period "
@@ -695,14 +699,17 @@ def test_render_states_absence_with_the_fixed_sentence(cov: Coverage) -> None:
 
 
 def test_render_when_no_source_was_searched(cov: Coverage) -> None:
+    # Nothing searched is not "no evidence found in the sources searched" (Fable review truth-07).
     text = render_coverage(cov.to_dict())
     assert text.splitlines()[0] == "No source was searched."
-    assert ABSENCE_SENTENCE in text
-    assert "Period covered: any date (no period was set)." in text
+    assert text.count("No source was searched.") == 1
+    assert ABSENCE_SENTENCE not in text
+    assert "Period asked about: any date (no period was set)." in text
     cov.lane("wayback").skipped("skipped_offline", "nothing was sent")
     text = render_coverage(cov.to_dict())
-    assert "No source was searched." not in text
-    assert ABSENCE_SENTENCE in text
+    assert text.splitlines()[0] == "Not searched: wayback (offline: nothing was sent)."
+    assert "No source was searched." in text
+    assert ABSENCE_SENTENCE not in text
 
 
 def test_partly_searched_lanes_count_their_hits(cov: Coverage) -> None:
@@ -728,7 +735,7 @@ def test_render_period_forms(
     cov.window(low, high)
     cov.lane("local").searched(1, window=(low, high))
     text = render_coverage(cov.to_dict())
-    assert f"Period covered: {expected}." in text
+    assert f"Period asked about: {expected}." in text
     if low or high:
         assert f"local (1 hit, {expected})" in text
 
@@ -838,6 +845,10 @@ def test_no_combination_ever_states_non_existence(clock: FakeClock) -> None:
         hits = _apply(cov, "arquivo", first)
         if second is not None:
             hits += _apply(cov, "local", second)
+        searched = any(
+            outcome is not None and outcome[0] in ("searched", "partly")
+            for outcome in (first, second)
+        )
         cov.window(*window)
         if n_thin is not None:
             cov.thin_evidence(n_thin)
@@ -848,7 +859,9 @@ def test_no_combination_ever_states_non_existence(clock: FakeClock) -> None:
         for lang in ("en", "de"):
             text = render_coverage(cov.to_dict(), lang=lang)
             assert not FORBIDDEN.search(text), text
-            assert (ABSENCE_SENTENCE in text) == (hits == 0), text
+            # The absence sentence only when something was searched (Fable review truth-07).
+            assert (ABSENCE_SENTENCE in text) == (searched and hits == 0), text
+            assert ("No source was searched." in text) == (not searched), text
             assert "arquivo" in text
         checked += 1
     assert checked == len(_outcomes()) * 4 * 4 * 4 * 3 * 2

@@ -1,0 +1,144 @@
+# Example profile. Numbers are not measured on any machine.
+#
+# A librarian for a 16 GB card: Qwen3.5-9B served by vLLM on the operator's own
+# machine. Every key of profile_version 1 is written out so this file doubles as
+# a reference. Measured fields (effective context, speeds, eval scores) stay null
+# until the operator measures them on their own hardware and gold set.
+
+profile_version: 1
+profile_id: local-16gb-qwen3.5-9b
+role: librarian
+family: qwen3.5
+served_model_name: Qwen/Qwen3.5-9B
+location: local
+modalities:
+  - text
+known_quirks:
+  - thinking is on by default; the server's reasoning parser keeps it out of content
+  - send tool arguments as objects
+fallback_profile_id: null
+
+weights:
+  repo: Qwen/Qwen3.5-9B
+  revision: null
+  quantization: null
+  size_bytes: null
+  publisher_verified: false
+  requires_trust_remote_code: false
+
+licence:
+  id: Apache-2.0
+  obligations: []
+
+endpoint:
+  base_url: http://localhost:8000/v1
+  api_dialect: chat_completions
+  api_key_env: null
+  retirement_date: null
+  connect_timeout_s: 5.0
+  read_timeout_s: 120.0
+
+engine:
+  name: vllm
+  version: null
+  offload_plan: null
+  launch_args:
+    - --enable-auto-tool-choice
+    - --tool-call-parser
+    - qwen3_coder
+    - --reasoning-parser
+    - qwen3
+    - --language-model-only
+    - --max-model-len
+    - "32768"
+  vram_required_bytes: null
+  ram_required_bytes: null
+
+context:
+  window_advertised: 262144
+  window_configured: 32768
+  effective_measured: null
+  measured_on: null
+  evidence_budget_tokens: 20000
+  max_passages: 40
+  passage_token_limit: 800
+  compaction_trigger_tokens: null
+  max_output_tokens: 2048
+  reasoning_reserve_tokens: 4096
+  token_count_method: ratio
+  chars_per_token: 3.5
+
+template:
+  source: null
+  system_role_support: true
+  stop_sequences: []
+
+tools:
+  mode: native
+  parser: qwen3_coder
+  strict: false
+  parallel_calls: false
+  tool_choice_supported: false
+  empty_tool_call_policy: retry_once
+  max_tool_rounds: 4
+  max_searches: 3
+  arguments_as: object
+
+reasoning:
+  always_on: false
+  must_echo: false
+  control_values: {}
+  output_field_name: null
+
+structured_output: json_schema
+
+cache:
+  kind: null
+  prefix_match_unit: null
+  enable_flags: []
+  prefix_cache_verified: false
+  warmup: false
+  static_prefix_layout: true
+
+sampling: {}
+
+citation:
+  mode: ids
+  exact_quote_check: true
+  verifier_profile_id: verifier-minicheck
+  max_unsupported_rate: null
+  abstain_rule: null
+
+policy:
+  answer_from_evidence_only: true
+  prior_knowledge_policy: forbid
+
+remote:
+  allow_remote_evidence: false
+  provider: null
+  provider_terms_checked_on: null
+  provider_no_retention: false
+
+measured_speed:
+  prefill_tok_s_8k: null
+  prefill_tok_s_32k: null
+  prefill_tok_s_128k: null
+  decode_tok_s: null
+  time_to_first_token_s: null
+  hardware: null
+  date: null
+
+price_per_million:
+  input: null
+  cached_input: null
+  output: null
+  source: null
+  date: null
+
+eval_scores:
+  answer_accuracy: null
+  citation_precision: null
+  citation_recall: null
+  unsupported_rate: null
+  date_fidelity: null
+  run_date: null

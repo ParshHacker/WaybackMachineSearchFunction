@@ -987,10 +987,12 @@ def test_a_vanished_capture_excludes_only_that_url(led: ExclusionLedger) -> None
     assert not led.is_excluded("http://example.org/foo/bar")
     assert not led.is_excluded("http://example.org/foo?x=1")
     assert led.observe_cdx("http://example.org/foo", 200, [], held=["2005"]) == page
-    # A 403 still covers what lies under the URL, as an operator's prefix does.
+    # A 403 is exact too (Fable review gates-08): a firewall or a rate limiter
+    # answers 403 as well, so it never covers what lies under the URL.
     led.observe_cdx("http://example.net/blocked", 403, [])
-    assert led.is_excluded("http://example.net/blocked/page")
-    assert [e.exact for e in led.entries()] == [True, True, False]
+    assert led.is_excluded("http://example.net/blocked")
+    assert not led.is_excluded("http://example.net/blocked/page")
+    assert [e.exact for e in led.entries()] == [True, True, True]
 
 
 def test_a_vanished_entry_is_exact_with_the_real_canonicaliser(
