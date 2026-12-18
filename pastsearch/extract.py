@@ -7,6 +7,12 @@ and the page's link density. ``decode_html`` turns raw bytes into text the way a
 browser of the time would have, and ``looks_parked`` spots the parked or
 for-sale page that often stands where a dead blog used to be.
 
+Two hooks let other modules read the tree this module parses, without a second
+parse: ``extract(..., on_tree=...)`` hands the parsed page to a callback (media
+extraction uses it), and ``boilerplate_regions`` says which part of a page each
+element sits in (the licence detector uses it). ``EXTRACT_VERSION`` names this
+version of the extraction; text stored under another version is read again.
+
 Every function here is total: old web pages are full of broken markup, wrong
 charsets and binary junk, so bad input gives empty results, never an exception.
 Nothing here touches the network. trafilatura and htmldate are only ever given
@@ -17,7 +23,9 @@ from __future__ import annotations
 
 import codecs
 import json
+import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -40,7 +48,25 @@ from pastsearch.util import (
     url_key,
 )
 
-__all__ = ["Extracted", "decode_html", "extract", "looks_parked"]
+__all__ = [
+    "EXTRACT_VERSION",
+    "REGIONS",
+    "UNKNOWN_REGION",
+    "Extracted",
+    "boilerplate_regions",
+    "decode_html",
+    "extract",
+    "looks_parked",
+]
+
+log = logging.getLogger("pastsearch")
+
+# The version of the text extraction. Raise it whenever the same page would give
+# another text, title or dateline; compare.py reads a stored capture again when
+# it was extracted under another version. Version 1 is the only one so far, so
+# every stored text was made by it; the store must record the version per page
+# from the day it is raised.
+EXTRACT_VERSION = "pastsearch-extract/1"
 
 
 @dataclass
@@ -522,10 +548,106 @@ def _guess_lang(text: str) -> str | None:
     return None
 
 
+# -------------------------------------------------------------------- regions
+
+# The parts of a page boilerplate_regions tells apart (the same names as
+# openexport.detect.REGIONS), and what it gives an element it cannot place.
+REGIONS: tuple[str, ...] = ("head", "main", "footer", "sidebar", "header")
+UNKNOWN_REGION = "unknown"
+
+_FOOTER_WORDS = ("footer", "copyright", "colophon", "legal", "siteinfo")
+_SIDEBAR_WORDS = ("sidebar", "nav", "blogroll")
+_HEADER_WORDS = ("header", "masthead")
+_MAIN_TOKENS = frozenset({"main", "content", "article", "post", "entry", "story"})
+_TOKEN_SPLIT_RE = re.compile(r"[\W_]+")
+
+
+def _marked_region(el: Any) -> str | None:
+    """The region an element's own tag, role, id or class names; None when it names none."""
+    tag = _tag(el).lower()
+    if tag == "head":
+        return "head"
+    if tag in ("html", "body"):
+        return None
+    ident = f"{el.get('id') or ''} {el.get('class') or ''}".casefold()
+    if tag == "footer" or any(word in ident for word in _FOOTER_WORDS):
+        return "footer"
+    if tag in ("aside", "nav") or any(word in ident for word in _SIDEBAR_WORDS):
+        return "sidebar"
+    if tag == "header" or any(word in ident for word in _HEADER_WORDS):
+        return "header"
+    names = ident.split()
+    tokens = {token for token in _TOKEN_SPLIT_RE.split(ident) if token}
+    if (
+        tag in ("main", "article")
+        or (el.get("role") or "").strip().casefold() == "main"
+        or tokens & _MAIN_TOKENS
+        or any(_MAIN_CONTENT_RE.match(name) for name in names)
+    ):
+        return "main"
+    return None
+
+
+def boilerplate_regions(root: Any) -> dict[Any, str]:
+    """The region of every element of a parsed page: a value of ``REGIONS`` or ``UNKNOWN_REGION``.
+
+    ``root`` is an lxml element, as ``extract`` hands to ``on_tree``. The
+    result maps each element under it (``root`` included) to:
+
+    - ``"head"``: ``<head>`` and everything in it;
+    - ``"footer"``: ``<footer>`` and an element whose id or class holds
+      "footer", "copyright", "colophon", "legal" or "siteinfo";
+    - ``"sidebar"``: ``<aside>``, ``<nav>`` and an id or class holding
+      "sidebar", "nav" or "blogroll";
+    - ``"header"``: ``<header>`` and an id or class holding "header" or
+      "masthead";
+    - ``"main"``: ``<main>``, ``<article>``, ``role="main"``, and an id or class
+      that names the main content ("post", "entry-content", "main", "story").
+
+    The nearest marked ancestor (or the element itself) decides, and an element
+    that matches two takes the first of footer, sidebar, header, main. Marks on
+    ``<html>`` and ``<body>`` are ignored.
+
+    What no mark covers depends on the page. When the page marks a main part
+    anywhere, the rest of its body is ``UNKNOWN_REGION``: the page said where
+    its content is, and this is not it. When the page marks no main part (the
+    table layouts of the old web), what is left of the body once the marked
+    footer, sidebar and header are taken away is ``"main"``. ``<html>`` and
+    ``<body>`` themselves are always ``UNKNOWN_REGION``.
+
+    A value that is not a parsed element gives ``{}``; this function does not
+    raise.
+    """
+    if not isinstance(getattr(root, "tag", None), str) or not hasattr(root, "iterchildren"):
+        return {}
+    regions: dict[Any, str | None] = {}
+    marks_main = False
+    stack: list[tuple[Any, str | None]] = [(root, None)]
+    while stack:
+        el, inherited = stack.pop()
+        if not isinstance(el.tag, str):
+            continue
+        region = "head" if inherited == "head" else (_marked_region(el) or inherited)
+        marks_main = marks_main or region == "main"
+        regions[el] = region
+        stack.extend((child, region) for child in el.iterchildren())
+    rest = UNKNOWN_REGION if marks_main else "main"
+    return {
+        el: region or (UNKNOWN_REGION if _tag(el).lower() in ("html", "body") else rest)
+        for el, region in regions.items()
+    }
+
+
 # ------------------------------------------------------------------- extract
 
 
-def extract(html: bytes | str, url: str, capture_ts: str | None = None) -> Extracted:
+def extract(
+    html: bytes | str,
+    url: str,
+    capture_ts: str | None = None,
+    *,
+    on_tree: Callable[[Any, str], object] | None = None,
+) -> Extracted:
     """Read one page: title, clean text, dateline, outlinks, blogroll, language, counts.
 
     ``html`` may be bytes (decoded with ``decode_html``; callers that have the
@@ -541,6 +663,15 @@ def extract(html: bytes | str, url: str, capture_ts: str | None = None) -> Extra
     when trafilatura finds nothing, the visible text read by the standard
     library's parser. Empty or garbage
     input gives an empty ``Extracted``; this function does not raise.
+
+    ``on_tree``, when given, is called once as ``on_tree(root, page_url)`` with
+    the parsed lxml tree this function reads and the page's own address (a
+    replay link already unwrapped), before the text is extracted; it is how
+    ``media_extract.extract_media`` and ``boilerplate_regions`` see the page
+    without a second parse. It must not change the tree. It is not called for
+    a page with no document to parse. Whatever it raises is logged (the class
+    of the error only) and extraction goes on: the result is the same with
+    and without a callback.
     """
     if isinstance(html, (bytes, bytearray, memoryview)):
         markup = decode_html(bytes(html))
@@ -561,6 +692,11 @@ def extract(html: bytes | str, url: str, capture_ts: str | None = None) -> Extra
         return Extracted(title=title, text=text, lang=_guess_lang(text), n_words=len(text.split()))
 
     visible, linked = _prepare(root)
+    if on_tree is not None:
+        try:
+            on_tree(root, url)
+        except Exception as exc:  # a reader of the tree must never cost the page
+            log.warning("pastsearch: an on_tree callback failed (%s)", type(exc).__name__)
     outlinks, blogroll = _links(root, url)
     page_title = _page_title(root)
     found_title, text = _trafilatura(root, url)

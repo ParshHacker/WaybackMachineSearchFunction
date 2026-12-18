@@ -23,7 +23,7 @@ import pytest
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.warcwriter import WARCWriter
 
-from pastsearch import cite, licences
+from pastsearch import cite, licences, textsig
 from pastsearch.ai import packer
 from pastsearch.ai.llm import LLM, LLMUnavailable
 from pastsearch.ai.profile import Profile, load_all
@@ -341,10 +341,14 @@ VECTORS = [
 
 @pytest.mark.parametrize(("text", "expected"), VECTORS)
 def test_f_both_simhash_copies_give_the_contract_vectors(text: str, expected: int | None) -> None:
-    assert packer._simhash64(text) == cluster.simhash64(text) == expected
+    # One function since the merge: the packer and the clusterer both use textsig's.
+    assert cluster.simhash64 is textsig.simhash64 is packer.simhash64
+    assert cluster.hamming is textsig.hamming is packer.hamming
+    assert not hasattr(packer, "_simhash64") and not hasattr(packer, "_hamming")
+    assert textsig.simhash64(text) == cluster.simhash64(text) == expected
     if expected is not None:
         base = 0x4A845F79D7B22CE1
-        assert packer._hamming(base, expected) == cluster.hamming(base, expected)
+        assert textsig.hamming(base, expected) == cluster.hamming(base, expected)
 
 
 # ----------------------------------------------------------------------- (g)

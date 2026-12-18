@@ -313,8 +313,19 @@ def test_over_ceiling_too_many_words(shared: dict[str, Any], app: App) -> None:
     assert validate(shared, app, "local").ok  # local mode has no ceilings
 
 
+def _two_quotes_per_page(app: App) -> None:
+    """Let the answer builder take two quotes from a page, which no configuration may ask for.
+
+    ``Config`` refuses ``quotes_per_result`` above 1, so the value is set on
+    the object in memory: the tests below need an answer that breaks the
+    ceiling, to see the validator catch it.
+    """
+    app.cfg = replace(app.cfg)
+    app.cfg.quotes_per_result = 2
+
+
 def test_over_ceiling_too_many_quotes_per_page(app: App, pages: dict[str, int]) -> None:
-    app.cfg = replace(app.cfg, quotes_per_result=2)
+    _two_quotes_per_page(app)
     made = build(app)
     assert len(made.period) == 6 and validate(made, app, "shared").ok
     app.cfg = replace(app.cfg, quotes_per_result=1)
@@ -326,9 +337,9 @@ def test_over_ceiling_too_many_quotes_per_page(app: App, pages: dict[str, int]) 
 
 
 def test_over_ceiling_too_many_quotes_per_voice(app: App, pages: dict[str, int]) -> None:
-    app.cfg = replace(app.cfg, quotes_per_result=2)
+    _two_quotes_per_page(app)
     made = build(app)
-    app.cfg = replace(app.cfg, quotes_per_voice=1)
+    app.cfg.quotes_per_voice = 1
     report = validate(made, app, "shared")
     assert rules(report) == [
         ("over_ceiling", 2), ("over_ceiling", 4), ("over_ceiling", 6), ("over_ceiling", 8),
@@ -339,12 +350,12 @@ def test_over_ceiling_too_many_quotes_per_voice(app: App, pages: dict[str, int])
 def test_over_ceiling_counts_the_voice_of_the_address_not_the_claimed_one(
     app: App, pages: dict[str, int]
 ) -> None:
-    app.cfg = replace(app.cfg, quotes_per_result=2)
+    _two_quotes_per_page(app)
     made = build(app).to_dict()
     for n, quote in enumerate((*made["period"], *made["later_copies"])):
         quote["voice"] = f"invented{n}.example.org"  # every quote claims a voice of its own
     assert validate(made, app, "shared").ok  # control: within the default 3 per voice
-    app.cfg = replace(app.cfg, quotes_per_voice=1)
+    app.cfg.quotes_per_voice = 1
     report = validate(made, app, "shared")
     assert rules(report) == [
         ("over_ceiling", 2), ("over_ceiling", 4), ("over_ceiling", 6), ("over_ceiling", 8),

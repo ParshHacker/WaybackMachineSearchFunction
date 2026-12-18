@@ -79,6 +79,14 @@ def test_the_module_list_covers_subpackages() -> None:
     assert _module_name(ROOT / "pastsearch" / "__init__.py") == "pastsearch"
     assert _module_name(ROOT / "pastsearch" / "lanes" / "local.py") == "pastsearch.lanes.local"
     assert "pastsearch.net" in MODULES and "pastsearch" in MODULES
+    # Every module of every subpackage is on the list (pastsearch.<sub>.<module>).
+    for sub in ("ai", "eval", "lanes", "openexport", "sources", "topicindex"):
+        assert f"pastsearch.{sub}" in MODULES
+        for path in (ROOT / "pastsearch" / sub).glob("*.py"):
+            if path.name != "__init__.py":
+                assert f"pastsearch.{sub}.{path.stem}" in MODULES
+    for name in ("pastsearch.ai.verify", "pastsearch.eval.run", "pastsearch.topicindex.export"):
+        assert name in MODULES
 
 
 @pytest.mark.parametrize("module", MODULES)
@@ -161,38 +169,152 @@ def test_the_packaged_manifest_loads_from_an_installed_copy(tmp_path: Path) -> N
 _DISTRIBUTION_OF = {"yaml": "pyyaml"}
 
 
+# Optional libraries (an extra other than "dev") may be imported by these functions only,
+# inside the function, so that importing pastsearch never needs them:
+# (file, enclosing function, top-level import name).
+OPTIONAL_IMPORTS_ALLOWED = frozenset(
+    {
+        ("pastsearch/ai/verify.py", "_load", "torch"),
+        ("pastsearch/ai/verify.py", "_load", "transformers"),
+    }
+)
+
+
+def _third_party_import_sites(root: Path) -> set[tuple[str, str | None, str]]:
+    """(file, innermost enclosing function or None, top-level name) of each third-party import.
+
+    Walks ``root/pastsearch/**/*.py``, every subpackage included.
+    """
+    sites: set[tuple[str, str | None, str]] = set()
+
+    def visit(node: ast.AST, name: str, function: str | None) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        found: list[str] = []
+        if isinstance(node, ast.Import):
+            found = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found = [node.module.split(".")[0]]
+        for top in found:
+            if top != "pastsearch" and top not in sys.stdlib_module_names:
+                sites.add((name, function, top))
+        for child in ast.iter_child_nodes(node):
+            visit(child, name, function)
+
+    for name, tree in _package_trees(root):
+        visit(tree, name, None)
+    return sites
+
+
 def _third_party_imports() -> set[str]:
-    names: set[str] = set()
-    for path in sorted((ROOT / "pastsearch").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                names.add(node.module.split(".")[0])
-    return {
-        name for name in names
-        if name != "pastsearch" and name not in sys.stdlib_module_names
-    }  # fmt: skip
+    return {top for _, _, top in _third_party_import_sites(ROOT)}
+
+
+def _requirement_names(requirements: list[str]) -> set[str]:
+    return {re.split(r"[<>=!~\[; ]", item, maxsplit=1)[0].lower() for item in requirements}
+
+
+def _undeclared_imports(root: Path, declared: set[str], optional: set[str]) -> list[str]:
+    """Each import of a library that is not a dependency, and each optional one out of place."""
+    found: list[str] = []
+    for name, function, top in sorted(
+        _third_party_import_sites(root), key=lambda site: (site[0], site[1] or "", site[2])
+    ):
+        distribution = _DISTRIBUTION_OF.get(top, top).lower()
+        if distribution in declared:
+            continue
+        if distribution in optional and (name, function, top) in OPTIONAL_IMPORTS_ALLOWED:
+            continue
+        found.append(f"{name}: imports {top}" + (f" in {function}" if function else ""))
+    return found
 
 
 def test_every_third_party_import_is_a_declared_dependency() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    declared = {
-        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
-        for requirement in project["project"]["dependencies"]
-    }
-    # Libraries behind an optional extra may be imported too (lazily, by the module that needs them).
-    optional = {
-        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
-        for extra, requirements in project["project"].get("optional-dependencies", {}).items()
-        if extra != "dev"
-        for requirement in requirements
-    }
+    declared = _requirement_names(project["project"]["dependencies"])
+    # Libraries behind an optional extra may be imported too, but only lazily and only
+    # by the functions in OPTIONAL_IMPORTS_ALLOWED.
+    optional = set().union(
+        *(
+            _requirement_names(requirements)
+            for extra, requirements in project["project"]["optional-dependencies"].items()
+            if extra != "dev"
+        )
+    )
     imported = {_DISTRIBUTION_OF.get(name, name).lower() for name in _third_party_imports()}
-    assert {"lxml", "idna", "httpx"} <= imported
+    assert {"lxml", "idna", "httpx", "duckdb", "yaml"} <= _third_party_imports()
     assert imported - declared - optional == set()
     assert not optional & declared
+    assert _undeclared_imports(ROOT, declared, optional) == []
+    # The scan reaches every subpackage, and the allow-list names real imports only.
+    files = {name for name, _, _ in _third_party_import_sites(ROOT)}
+    for sub in ("ai", "eval", "topicindex", "sources", "openexport", "lanes"):
+        assert any(name.startswith(f"pastsearch/{sub}/") for name in files), sub
+    assert OPTIONAL_IMPORTS_ALLOWED <= _third_party_import_sites(ROOT)
+    assert {top for _, _, top in OPTIONAL_IMPORTS_ALLOWED} <= optional
+
+
+@pytest.mark.parametrize(
+    ("planted", "problem"),
+    [
+        (
+            {"pastsearch/eval/planted.py": "import numpy\n"},
+            "pastsearch/eval/planted.py: imports numpy",
+        ),
+        (
+            {"pastsearch/topicindex/planted.py": "def f():\n    import pandas\n"},
+            "pastsearch/topicindex/planted.py: imports pandas in f",
+        ),
+        # An optional library at module level, or in a function that is not on the list.
+        ({"pastsearch/ai/verify.py": "import torch\n"}, "pastsearch/ai/verify.py: imports torch"),
+        (
+            {"pastsearch/ai/packer.py": "def _load():\n    import transformers\n"},
+            "pastsearch/ai/packer.py: imports transformers in _load",
+        ),
+        (
+            {"pastsearch/ai/verify.py": "def other():\n    from torch import nn\n"},
+            "pastsearch/ai/verify.py: imports torch in other",
+        ),
+    ],
+)
+def test_the_import_guard_catches_a_planted_file(
+    tmp_path: Path, planted: dict[str, str], problem: str
+) -> None:
+    root = _plant(tmp_path, planted)
+    assert _undeclared_imports(root, {"httpx"}, {"torch", "transformers"}) == [problem]
+
+
+def test_the_import_guard_lets_through_what_is_allowed(tmp_path: Path) -> None:
+    root = _plant(
+        tmp_path,
+        {
+            "pastsearch/ai/verify.py": (
+                "import httpx\nimport json\nfrom pastsearch import util\nfrom . import llm\n"
+                "class B:\n    def _load(self):\n        import torch\n"
+                "        from transformers import AutoTokenizer\n"
+            ),
+        },
+    )
+    assert _undeclared_imports(root, {"httpx"}, {"torch", "transformers"}) == []
+
+
+def test_pyproject_declares_the_readme_the_licence_and_the_packaged_data() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["project"]["readme"] == "README.md"
+    assert project["project"]["license"] == "Apache-2.0"
+    assert project["project"]["license-files"] == ["LICENSE", "NOTICE"]
+    for name in ("README.md", "LICENSE", "NOTICE"):
+        assert (ROOT / name).is_file(), name
+    # License expressions and license-files need setuptools 77 or later.
+    (requirement,) = project["build-system"]["requires"]
+    assert requirement.startswith("setuptools>=")
+    assert int(requirement.removeprefix("setuptools>=").split(".")[0]) >= 77
+    package_data = project["tool"]["setuptools"]["package-data"]
+    assert package_data["pastsearch.ai"] == ["profiles/*.yaml"]
+    assert package_data["pastsearch.topicindex"] == ["sql/*.sql"]
+    built = {path.relative_to(ROOT).as_posix() for path in _built_package_files()}
+    assert any(fnmatch.fnmatchcase(name, "pastsearch/ai/profiles/*.yaml") for name in built)
+    assert any(fnmatch.fnmatchcase(name, "pastsearch/topicindex/sql/*.sql") for name in built)
 
 
 def test_the_wayback_package_is_not_a_dependency() -> None:

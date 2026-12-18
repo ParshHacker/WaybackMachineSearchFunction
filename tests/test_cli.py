@@ -365,3 +365,404 @@ def test_no_command_passes_the_worker_flag() -> None:
         node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
         for node in ast.walk(tree)
     ]  # fmt: skip  (control: the parse saw calls)
+
+
+# ------------------------------------------------------ the side modules' commands
+# Each is a thin wrapper: it builds the App, calls one side-module function with the
+# install's exclusion ledger and prints an envelope. None of them sends a request.
+
+DMOZ_DUMP = FIXTURES / "sources_dmoz_content.rdf.u8"
+EXCLUDED = "http://excluded.example.com/private/a"
+
+
+def _exclude(cli_env: Cli, clock: FakeClock, what: str) -> None:
+    with _open(cli_env, clock) as app:
+        app.exclusions.add(what, reason="operator")
+
+
+def _evidence_urls(cli_env: Cli) -> set[str]:
+    import duckdb
+
+    root = load_config(cli_env.config).evidence_root
+    files = sorted(path.as_posix() for path in root.rglob("*.parquet"))
+    if not files:
+        return set()
+    with duckdb.connect() as con:
+        rows = con.execute(
+            "SELECT url FROM read_parquet($files::VARCHAR[], hive_partitioning = false)",
+            {"files": files},
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+def _usage_error(cli_env: Cli, *argv: str) -> None:
+    with pytest.raises(SystemExit) as stop:
+        main(["--config", str(cli_env.config), *argv])
+    assert stop.value.code == 2
+    cli_env.capsys.readouterr()
+
+
+def test_ingest_dmoz_writes_evidence_and_skips_an_excluded_address(
+    cli_env: Cli, clock: FakeClock
+) -> None:
+    code, env = cli_env("ingest-dmoz", str(DMOZ_DUMP), "--snapshot-date", "2005-03-01")
+    assert code == 0 and env["data"]["source_id"] == "dmoz" and env["data"]["rows_written"] == 5
+    assert env["request"] == {"tool": "ingest-dmoz", "snapshot_date": "2005-03-01"}
+    root = load_config(cli_env.config).data_root
+    assert all((root / name).is_file() for name in env["data"]["files"])
+    urls = sorted(_evidence_urls(cli_env))
+    assert len(urls) >= 2
+    # The same dump again, with one of its addresses on the ledger: that row is not written.
+    shutil.rmtree(root / "evidence")
+    _exclude(cli_env, clock, urls[0])
+    code, env = cli_env("ingest-dmoz", str(DMOZ_DUMP), "--snapshot-date", "2005-03-01")
+    assert code == 0 and env["data"]["skipped"]["excluded"] >= 1
+    assert urls[0] not in _evidence_urls(cli_env) and urls[1] in _evidence_urls(cli_env)
+    assert cli_env.web.requests == []
+
+
+def test_ingest_dmoz_errors_are_envelopes(cli_env: Cli) -> None:
+    code, env = cli_env("ingest-dmoz", str(cli_env.config.parent / "missing.rdf.u8"))
+    assert code == 1 and env["ok"] is False
+    assert str(cli_env.config.parent) not in cli_env.last_out  # no path of the install is shown
+    code, env = cli_env("ingest-dmoz", str(DMOZ_DUMP), "--snapshot-date", "not a day")
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    _usage_error(cli_env, "ingest-dmoz")
+
+
+def test_ingest_wikipedia_keeps_the_held_out_articles_out(cli_env: Cli, tmp_path: Path) -> None:
+    from tests.eval_helpers import HELD_OUT, write_toy_gold
+
+    gold = write_toy_gold(tmp_path / "gold")
+    code, env = cli_env("ingest-wikipedia", "citations",
+                        str(FIXTURES / "sources_wiki_articles.jsonl"), "--gold", str(gold))  # fmt: skip
+    assert code == 0 and env["data"]["source_id"] == "wikipedia"
+    assert env["data"]["holdout_ids"] == 1 and env["data"]["skipped"]["holdout"] == 1
+    assert env["request"] == {"tool": "ingest-wikipedia", "what": "citations", "wiki": "enwiki"}
+    code, env = cli_env(
+        "ingest-wikipedia", "links", str(FIXTURES / "sources_wiki_externallinks_new.sql"),
+        "--page-sql", str(FIXTURES / "sources_wiki_page.sql"),
+        "--dump-date", "2024-01-01", "--gold", str(gold),
+    )  # fmt: skip
+    assert code == 0 and env["data"]["skipped"]["holdout"] == 1
+    assert env["data"]["extractor_version"].startswith("pastsearch-wiki-links/")
+    assert env["request"]["dump_date"] == "2024-01-01"
+    assert HELD_OUT.startswith("enwiki:") and cli_env.web.requests == []
+
+
+def test_ingest_wikipedia_needs_the_gold_folder_and_reads_first_seen(
+    cli_env: Cli, tmp_path: Path
+) -> None:
+    from tests.eval_helpers import write_toy_gold
+
+    articles = str(FIXTURES / "sources_wiki_articles.jsonl")
+    links = [str(FIXTURES / "sources_wiki_externallinks_new.sql"),
+             "--page-sql", str(FIXTURES / "sources_wiki_page.sql")]  # fmt: skip
+    # Without --gold the hold-out could not be kept: a usage error, nothing is read.
+    _usage_error(cli_env, "ingest-wikipedia", "citations", articles)
+    _usage_error(cli_env, "ingest-wikipedia", "links", *links, "--dump-date", "2024-01-01")
+    _usage_error(cli_env, "ingest-wikipedia", "links", *links, "--gold", str(tmp_path))
+    code, env = cli_env("ingest-wikipedia", "citations", articles,
+                        "--gold", str(tmp_path / "no-such-gold"))  # fmt: skip
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    assert not load_config(cli_env.config).evidence_root.exists()
+    gold = write_toy_gold(tmp_path / "gold")
+    seen = tmp_path / "first_seen.jsonl"
+    seen.write_text('{"page_id": 1, "url": "http://a.example.org/", "first_seen": "2010-01-01"}\n'
+                    "\nnot json\n", encoding="utf-8")  # fmt: skip
+    code, env = cli_env("ingest-wikipedia", "links", *links, "--dump-date", "2024-01-01",
+                        "--first-seen", str(seen), "--gold", str(gold))  # fmt: skip
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    assert "line 3" in env["error"]["message"]
+    seen.write_text('{"page_id": 1, "url": "http://a.example.org/", "first_seen": "2010-01-01"}\n',
+                    encoding="utf-8")  # fmt: skip
+    code, env = cli_env("ingest-wikipedia", "links", *links, "--dump-date", "2024-01-01",
+                        "--first-seen", str(seen), "--gold", str(gold))  # fmt: skip
+    assert code == 0 and env["data"]["rows_written"] >= 1
+
+
+def test_topicindex_export_leaves_an_excluded_address_out(
+    cli_env: Cli, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pastsearch import joins
+
+    code, _ = cli_env("ingest-dmoz", str(DMOZ_DUMP), "--snapshot-date", "2005-03-01")
+    assert code == 0
+    urls = sorted(_evidence_urls(cli_env))
+    _exclude(cli_env, clock, urls[0])
+    monkeypatch.setattr(joins, "git_commit", lambda: "c" * 40)
+    out = tmp_path / "index"
+    code, env = cli_env("topicindex", "export", str(out), "--profile", "public")
+    assert code == 0
+    manifest = env["data"]["manifest"]
+    assert manifest["profile"] == "public" and manifest["git_commit"] == "c" * 40
+    assert manifest["counts"]["dropped_excluded"] == 1
+    assert manifest["counts"]["rows_written"] == len(urls) - 1
+    written = b"".join(path.read_bytes() for path in out.rglob("*") if path.is_file())
+    assert urls[0].encode() not in written and urls[1].encode() in written
+    assert env["request"] == {"tool": "topicindex export", "profile": "public",
+                              "publish_resolutions": False}  # fmt: skip
+    # A folder that already holds an export is refused, as an envelope.
+    code, env = cli_env("topicindex", "export", str(out))
+    assert code == 1 and env["ok"] is False
+    _usage_error(cli_env, "topicindex", "export", str(out), "--profile", "everything")
+    assert cli_env.web.requests == []
+
+
+def test_topicindex_lookup_prints_the_records_and_hides_an_excluded_one(
+    cli_env: Cli, clock: FakeClock, tmp_path: Path
+) -> None:
+    from pastsearch.topicindex import cdxj
+
+    rows = [
+        {"urlkey": "com,example)/a", "capture_ts": "20050301000000", "url": "http://example.com/a"},
+        {"urlkey": "com,example)/a", "capture_ts": "20090301000000", "url": "http://example.com/a"},
+        {"urlkey": "com,example,excluded)/private/a", "capture_ts": "20050301000000",
+         "url": EXCLUDED},
+    ]  # fmt: skip
+    cdxj.write_cdxj(rows, tmp_path / "idx")
+    index = str(tmp_path / "idx" / "topicindex.idx")
+    code, env = cli_env("topicindex", "lookup", index, "com,example)/a")
+    assert code == 0 and env["data"]["urlkey"] == "com,example)/a"
+    assert [record["timestamp"] for record in env["data"]["records"]] == [
+        "20050301000000", "20090301000000"]  # fmt: skip
+    assert env["data"]["records"][0]["fields"]["url"] == "http://example.com/a"
+    code, env = cli_env("topicindex", "lookup", index, "com,example)/a",
+                        "--from", "2009", "--to", "2009")  # fmt: skip
+    assert [record["timestamp"] for record in env["data"]["records"]] == ["20090301000000"]
+    assert env["request"]["window"] == {"from": "2009", "to": "2009"}
+    key = "com,example,excluded)/private/a"
+    code, env = cli_env("topicindex", "lookup", index, key)
+    assert code == 0 and len(env["data"]["records"]) == 1
+    _exclude(cli_env, clock, EXCLUDED)  # the index is older than the ledger now
+    code, env = cli_env("topicindex", "lookup", index, key)
+    assert code == 0 and env["data"]["records"] == []
+    code, env = cli_env("topicindex", "lookup", str(tmp_path / "missing.idx"), key)
+    assert code == 1 and env["ok"] is False
+    assert cli_env.web.requests == []
+
+
+def test_profile_check_says_why_a_profile_does_not_fit_the_mode(cli_env: Cli) -> None:
+    code, env = cli_env("profile", "check")
+    assert code == 0 and env["data"]["mode"] == "shared"
+    profiles = env["data"]["profiles"]
+    assert len(profiles) >= 3
+    remote = profiles["remote-example"]
+    assert remote["fits"] is False
+    assert "remote_in_shared_mode" in [problem["code"] for problem in remote["problems"]]
+    fitting = next(name for name, checked in profiles.items() if checked["fits"])
+    assert profiles[fitting] == {"fits": True, "problems": []}
+    code, env = cli_env("profile", "check", fitting)
+    assert code == 0 and list(env["data"]["profiles"]) == [fitting]
+    assert env["request"] == {"tool": "profile check", "profile_id": fitting, "mode": "shared"}
+    code, env = cli_env("profile", "check", "no-such-profile")
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    assert cli_env.web.requests == []
+
+
+def test_profile_check_reads_the_configured_folder_and_mode(cli_env: Cli, tmp_path: Path) -> None:
+    from pastsearch.ai import profile as profile_module
+
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    packaged = sorted(Path(profile_module.__file__).parent.glob("profiles/*.yaml"))
+    for path in packaged:
+        shutil.copyfile(path, folder / path.name)
+    (folder / packaged[0].name).write_text("not: [a, profile", encoding="utf-8")
+    code, env = cli_env("profile", "check")  # the packaged examples: the folder is not read yet
+    assert code == 0
+    text = cli_env.config.read_text(encoding="utf-8")
+    cli_env.config.write_text(text + f"profiles_dir: {folder.as_posix()}\nmode: local\n",
+                              encoding="utf-8")  # fmt: skip
+    code, env = cli_env("profile", "check")  # a broken file in the configured folder
+    assert code == 1 and env["ok"] is False
+    shutil.copyfile(packaged[0], folder / packaged[0].name)
+    code, env = cli_env("profile", "check", "remote-example")
+    assert code == 0 and env["data"]["mode"] == "local"
+    (checked,) = env["data"]["profiles"].values()
+    codes = [problem["code"] for problem in checked["problems"]]
+    assert "remote_in_shared_mode" not in codes and "remote_not_opted_in" in codes
+
+
+def _pointer_file(tmp_path: Path, document: object) -> str:
+    path = tmp_path / "pointers.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return str(path)
+
+
+def test_cite_prints_citations_and_drops_an_excluded_pointer(
+    cli_env: Cli, clock: FakeClock, tmp_path: Path
+) -> None:
+    pointers = [
+        {"url": ZEBRA, "capture_ts": "2005-06-01T00:00:00Z", "title": "Zebra crossings"},
+        {"url": EXCLUDED, "capture_ts": "20050601000000", "title": "A private page"},
+    ]
+    code, env = cli_env("cite", _pointer_file(tmp_path, pointers), "--format", "text",
+                        "--accessed", "2026-01-02")  # fmt: skip
+    assert code == 0 and env["data"]["pointers"] == 2 and env["data"]["excluded"] == 0
+    assert "Zebra crossings" in env["data"]["text"] and "A private page" in env["data"]["text"]
+    _exclude(cli_env, clock, EXCLUDED)
+    for fmt in ("text", "bibtex", "csl"):
+        code, env = cli_env("cite", _pointer_file(tmp_path, {"pointers": pointers}),
+                            "--format", fmt)  # fmt: skip
+        assert code == 0 and env["data"] == {**env["data"], "format": fmt, "pointers": 1,
+                                             "excluded": 1}  # fmt: skip
+        assert "excluded.example.com" not in cli_env.last_out
+        assert "A private page" not in cli_env.last_out
+    assert json.loads(env["data"]["text"])[0]["URL"].endswith(ZEBRA)
+    assert cli_env.web.requests == []
+
+
+def test_cite_errors(cli_env: Cli, tmp_path: Path) -> None:
+    for document in ("just text", {"pointers": "none"}, [1, 2], [{"title": "no address"}],
+                     [{"url": "ftp://example.com/a"}]):  # fmt: skip
+        code, env = cli_env("cite", _pointer_file(tmp_path, document), "--format", "text")
+        assert code == 1 and env["error"]["kind"] == "bad_request", document
+    broken = tmp_path / "broken.json"
+    broken.write_bytes(b"\xff\xfe not json {")
+    code, env = cli_env("cite", str(broken), "--format", "text")
+    assert code == 1 and env["error"]["message"] == cli.UNREADABLE_FILE
+    code, env = cli_env("cite", str(tmp_path / "missing.json"), "--format", "text")
+    assert code == 1 and env["error"]["message"] == cli.UNREADABLE_FILE
+    assert str(tmp_path) not in cli_env.last_out
+    code, env = cli_env("cite", _pointer_file(tmp_path, [{"url": ZEBRA}]), "--format", "text",
+                        "--accessed", "the other day")  # fmt: skip
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    _usage_error(cli_env, "cite", str(broken))  # --format is required
+    _usage_error(cli_env, "cite", str(broken), "--format", "docx")
+
+
+def _trail_file(tmp_path: Path) -> str:
+    from pastsearch import trailfile
+
+    trail = trailfile.Trail(
+        "Crossings",
+        [
+            trailfile.TrailPointer(url=ZEBRA, capture_ts="20050601000000", source_id="wayback",
+                                   title="Zebra crossings", note="start here"),
+            trailfile.TrailPointer(url=EXCLUDED, capture_ts="20050601000000",
+                                   source_id="wayback"),
+            trailfile.TrailPointer(url="http://kites.example.org/", source_id="delicious"),
+        ],
+        "2026-01-02T03:04:05Z",
+    )  # fmt: skip
+    path = tmp_path / "trail.json"
+    path.write_text(trailfile.export_trail(trail, "json", True), encoding="utf-8")
+    return str(path)
+
+
+def test_trail_import_shows_what_the_mode_and_the_ledger_allow(
+    cli_env: Cli, clock: FakeClock, tmp_path: Path
+) -> None:
+    path = _trail_file(tmp_path)
+    code, env = cli_env("trail", "import", path, "--mode", "local")
+    assert code == 0 and env["data"]["name"] == "Crossings"
+    assert env["data"]["created_at"] == "2026-01-02T03:04:05Z"
+    assert [p["url"] for p in env["data"]["pointers"]] == [ZEBRA, EXCLUDED,
+                                                           "http://kites.example.org/"]  # fmt: skip
+    assert env["data"]["hidden"] == 0 and env["data"]["skipped"] == []
+    assert env["data"]["pointers"][0]["labels"] == []
+    assert env["data"]["pointers"][0]["note"] is None  # a note in a file is never read back
+    _exclude(cli_env, clock, EXCLUDED)
+    code, env = cli_env("trail", "import", path, "--mode", "local")
+    assert [p["url"] for p in env["data"]["pointers"]] == [ZEBRA, "http://kites.example.org/"]
+    assert env["data"]["hidden"] == 1 and "excluded.example.com" not in cli_env.last_out
+    # Shared mode also hides a pointer of a source that may not be served to others.
+    code, env = cli_env("trail", "import", path)
+    assert code == 0 and env["request"] == {"tool": "trail import", "mode": "shared"}
+    assert [p["url"] for p in env["data"]["pointers"]] == [ZEBRA] and env["data"]["hidden"] == 2
+    code, env = cli_env("trail", "import", str(tmp_path / "missing.json"))
+    assert code == 1 and env["error"]["message"] == cli.UNREADABLE_FILE
+    (tmp_path / "other.json").write_text('{"format": "something else"}', encoding="utf-8")
+    code, env = cli_env("trail", "import", str(tmp_path / "other.json"))
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    assert cli_env.web.requests == []
+
+
+def test_trail_export_writes_a_file_in_another_format(
+    cli_env: Cli, clock: FakeClock, tmp_path: Path
+) -> None:
+    path = _trail_file(tmp_path)
+    _exclude(cli_env, clock, EXCLUDED)
+    code, env = cli_env("trail", "export", path, "--format", "markdown", "--mode", "local")
+    assert code == 0 and env["data"]["pointers"] == 2 and env["data"]["hidden"] == 1
+    assert env["data"]["text"].startswith("# Crossings")
+    assert f"https://web.archive.org/web/20050601000000/{ZEBRA}" in env["data"]["text"]
+    assert "excluded.example.com" not in cli_env.last_out
+    code, env = cli_env("trail", "export", path, "--format", "csv", "--mode", "local")
+    assert code == 0 and env["data"]["text"].splitlines()[0].startswith("url,")
+    assert env["request"] == {"tool": "trail export", "mode": "local", "format": "csv"}
+    for argv in (["trail", "export", "--format", "json"],
+                 ["trail", "export", path, "--answer", "a", "--hit", "h", "--format", "json"],
+                 ["trail", "export", "--answer", "a", "--format", "json"],
+                 ["trail", "export", path], ["trail"], ["trail", "import"]):  # fmt: skip
+        _usage_error(cli_env, *argv)
+
+
+def test_trail_export_of_the_next_steps_of_one_hit(cli_env: Cli, clock: FakeClock) -> None:
+    from pastsearch.lanes import hit_id_for
+
+    other, third = "http://other.example.org/kites", EXCLUDED
+    with _open(cli_env, clock) as app:
+        page = Page(url=ZEBRA, host="www.example.com", source="wayback",
+                    capture_ts="2005-06-01T00:00:00Z")  # fmt: skip
+        app.store.add_page(page, "zebra crossings", raw=ZEBRA_HTML, outlinks=[other, third])
+        hit = hit_id_for(page)
+        answer = app.store.answers.put([ZEBRA, other, third], hit_ids=[hit, None, None])
+    args = ("trail", "export", "--answer", answer, "--hit", hit, "--name", "Next steps",
+            "--format", "json", "--include-notes")  # fmt: skip
+    code, env = cli_env(*args)
+    assert code == 0 and env["data"]["pointers"] == 2 and env["data"]["hidden"] == 0
+    document = json.loads(env["data"]["text"])
+    assert document["name"] == "Next steps"
+    assert sorted((p["url"], p["found_by"]) for p in document["pointers"]) == [
+        (third, "outlink"), (other, "outlink")]  # fmt: skip
+    assert env["request"]["answer"] == answer and env["request"]["hit"] == hit
+    _exclude(cli_env, clock, EXCLUDED)
+    code, env = cli_env(*args)
+    assert code == 0 and [p["url"] for p in json.loads(env["data"]["text"])["pointers"]] == [other]
+    code, env = cli_env("trail", "export", "--answer", answer, "--hit", "hzzzzzzzzzzzzzzzz",
+                        "--format", "json")  # fmt: skip
+    assert code == 1 and env["error"]["kind"] == "bad_request"
+    assert cli_env.web.requests == []
+
+
+def test_eval_is_forwarded_whole_and_builds_no_app(
+    cli_env: Cli, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pastsearch.eval import run as eval_run
+
+    seen: list[list[str]] = []
+
+    def fake_main(argv: list[str]) -> int:
+        seen.append(list(argv))
+        return 7
+
+    def no_app(cfg: Config) -> App:
+        raise AssertionError("eval must not build an App")
+
+    monkeypatch.setattr(eval_run, "main", fake_main)
+    monkeypatch.setattr(cli, "build_app", no_app)
+    assert main(["eval", "score", "--run", "r.json", "--gold", "g", "--help"]) == 7
+    assert main(["--config", str(cli_env.config), "eval", "report", "x"]) == 7
+    assert main([f"--config={cli_env.config}", "eval"]) == 7
+    assert seen == [["score", "--run", "r.json", "--gold", "g", "--help"], ["report", "x"], []]
+    monkeypatch.undo()
+    # The real entry point: bad arguments are its own usage error, status 2.
+    assert main(["eval", "no-such-action"]) == 2
+    assert main(["eval", "run"]) == 2
+    capsys.readouterr()
+
+
+def test_the_side_commands_are_listed_and_have_handlers() -> None:
+    side = ("ingest-dmoz", "ingest-wikipedia", "topicindex", "profile", "cite", "trail", "eval")
+    assert set(side) <= set(cli.COMMANDS)
+    assert set(cli.COMMANDS) - {"eval", "config"} == set(cli._HANDLERS)
+    help_text = cli._parser().format_help()
+    for name in side:
+        assert name in help_text
+    # The two Archive-side jobs have no command here.
+    assert "census" not in cli.COMMANDS and "extract-job" not in cli.COMMANDS
+    source = Path(cli.__file__).read_text(encoding="utf-8")
+    assert "topicindex.census" not in source.split('"""', 2)[2]
+    assert "extract_job" not in source.split('"""', 2)[2]

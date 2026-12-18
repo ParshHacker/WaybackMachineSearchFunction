@@ -44,8 +44,8 @@ Record text is never changed: the sentence spans in ``Packed.record_map`` are
 offsets into the caller's own strings, so a cited sentence ``n`` of record
 ``id`` is ``records[index]["text"][start:end]`` (hand-off H6).
 
-``_simhash64`` and ``_hamming`` follow section 4.3 of the Track B contract;
-``openexport.cluster`` holds the public copy, and the merge joins the two.
+Near-duplicate records are found with ``textsig.simhash64`` and
+``textsig.hamming``, the same functions the open export clusters with.
 
 What this module must never do: call a model, touch the network, the disk or
 the clock, import ``pastsearch.ai.profile`` (the profile is read by attribute),
@@ -54,9 +54,7 @@ or alter, strip or re-encode a record's text.
 
 from __future__ import annotations
 
-import hashlib
 import re
-import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -65,6 +63,7 @@ from typing import Any
 from pastsearch import dating, util
 from pastsearch.config import MODES
 from pastsearch.coverage import ABSENCE_SENTENCE
+from pastsearch.textsig import hamming, simhash64
 from pastsearch.util import DateLike
 
 __all__ = [
@@ -159,35 +158,6 @@ class Packed:
 
 
 # ------------------------------------------------------------------ simhash (4.3)
-
-
-def _simhash64(text: str) -> int | None:
-    """The 64-bit simhash of section 4.3 of the Track B contract; None when text has no word."""
-    tokens = re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold())
-    if not tokens:
-        return None
-    if len(tokens) < 5:
-        shingles = [" ".join(tokens)]
-    else:
-        shingles = [" ".join(tokens[i : i + 5]) for i in range(len(tokens) - 4)]
-    weights: dict[str, int] = {}
-    for shingle in shingles:
-        weights[shingle] = weights.get(shingle, 0) + 1
-    vector = [0] * 64
-    for shingle, weight in weights.items():
-        digest = hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest()
-        value = int.from_bytes(digest, "big")
-        for bit in range(64):
-            if (value >> bit) & 1:
-                vector[bit] += weight
-            else:
-                vector[bit] -= weight
-    return sum(1 << bit for bit in range(64) if vector[bit] > 0)
-
-
-def _hamming(a: int, b: int) -> int:
-    """The number of bits in which two simhashes differ."""
-    return (a ^ b).bit_count()
 
 
 # ------------------------------------------------------------------ sentences
@@ -590,9 +560,9 @@ def pack(
         if digest is not None and digest in kept_digests:
             drop(index, "duplicate_digest")
             continue
-        simhash = _simhash64(block.text) if block.kind == "E" else None
+        simhash = simhash64(block.text) if block.kind == "E" else None
         if simhash is not None and any(
-            _hamming(simhash, kept) <= NEAR_DUPLICATE_DISTANCE for kept in kept_hashes
+            hamming(simhash, kept) <= NEAR_DUPLICATE_DISTANCE for kept in kept_hashes
         ):
             drop(index, "near_duplicate")
             continue

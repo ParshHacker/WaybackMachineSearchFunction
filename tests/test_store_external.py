@@ -20,7 +20,7 @@ from warcio.warcwriter import WARCWriter
 
 from pastsearch.config import Config
 from pastsearch.models import Page
-from pastsearch.store import ExternalRootMissing, Store
+from pastsearch.store import ExternalRootMissing, Store, StoredRecordUnreadable
 from pastsearch.util import sha1_b32
 from tests.helpers import FakeClock
 
@@ -515,3 +515,64 @@ def test_indexed_pages_name_their_declared_input(ext_store: Store, bulk: Path) -
     assert ext_store.held_captures("http://mirror.example.net/okapi.html", "bulk") == [
         {"url": "http://mirror.example.net/okapi.html", "capture_ts": "2009-05-01T00:00:00Z"}
     ]
+
+
+# ------------------------------------------------ deferred review finding gates-18
+
+TINY_WARC = Path(__file__).parent / "fixtures" / "tiny.warc.gz"
+
+
+def test_an_absolute_path_outside_every_root_is_refused(store: Store, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "zzelsewhere"
+    elsewhere.mkdir()
+    secret = elsewhere / "secret.warc.gz"
+    secret.write_bytes(TINY_WARC.read_bytes())
+    with pytest.raises(StoredRecordUnreadable) as refused:
+        store.read_warc_record(str(secret), 0)
+    assert "zzelsewhere" not in str(refused.value)  # the message names no folder
+    assert "secret" not in str(refused.value)
+
+
+def test_an_absolute_path_inside_a_root_is_still_read(
+    ext_store: Store, ext_cfg: Config, bulk: Path
+) -> None:
+    held = bulk / "held.warc.gz"
+    held.write_bytes(TINY_WARC.read_bytes())
+    assert ext_store.read_warc_record(str(held), 0)["body"]
+    own = ext_cfg.warc_root / "wayback" / "own.warc.gz"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_bytes(TINY_WARC.read_bytes())
+    assert ext_store.read_warc_record(str(own), 0)["body"]
+    # A folder whose name merely starts like a root is outside it.
+    sibling = bulk.parent / (bulk.name + "-other")
+    sibling.mkdir()
+    (sibling / "x.warc.gz").write_bytes(TINY_WARC.read_bytes())
+    with pytest.raises(StoredRecordUnreadable):
+        ext_store.read_warc_record(str(sibling / "x.warc.gz"), 0)
+    with pytest.raises(StoredRecordUnreadable):
+        ext_store.read_warc_record(str(bulk / ".." / "bulk-other" / "x.warc.gz"), 0)
+
+
+def test_odd_external_references_raise_the_documented_errors(store: Store) -> None:
+    with pytest.raises(ValueError):  # not OverflowError
+        store.read_warc_record("@99999999999999999999999999/in.warc.gz", 0)
+
+
+def test_an_offset_inside_a_record_is_unreadable_not_a_library_error(
+    ext_store: Store, bulk: Path
+) -> None:
+    buffer = BytesIO()
+    writer = WARCWriter(buffer, gzip=False)
+    payload = b"<html><body>plain</body></html>"
+    headers = StatusAndHeaders("200 OK", [("Content-Type", "text/html")], protocol="HTTP/1.0")
+    writer.write_record(
+        writer.create_warc_record(
+            "http://example.com/", "response", payload=BytesIO(payload), http_headers=headers
+        )
+    )
+    (bulk / "plain.warc").write_bytes(buffer.getvalue())
+    root_id = ext_store.register_warc_root(bulk)
+    assert ext_store.read_warc_record(f"@{root_id}/plain.warc", 0)["body"] == payload
+    with pytest.raises(StoredRecordUnreadable) as refused:
+        ext_store.read_warc_record(f"@{root_id}/plain.warc", 7)
+    assert "plain.warc" not in str(refused.value)

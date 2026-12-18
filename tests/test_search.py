@@ -7,6 +7,7 @@ import re
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -911,3 +912,48 @@ def test_search_records_a_store_failure_as_a_skip(
     assert result["ok"]
     assert result["coverage"]["lanes"]["local"]["status"] == "skipped_offline"
     assert "secret" not in str(result)
+
+
+# ------------------------------------- notes the evaluation checks read
+
+
+def _note_kinds(result: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(note["kind"], note["text"]) for note in result["coverage"]["notes"]]
+
+
+def test_a_window_past_today_is_noted(app: App, clock: FakeClock) -> None:
+    app.lanes = ready(FakeLane("local", [make_hit("http://a.example.com/", "local")]))  # type: ignore[attr-defined]
+    today = datetime.fromtimestamp(clock(), UTC)
+    past = search_past(app, "zebra", "2005", "2005")
+    assert "window_future" not in [kind for kind, _ in _note_kinds(past)]
+    ahead = search_past(app, "zebra", "2005", str(today.year + 1))
+    assert ("window_future", search_module.NOTE_WINDOW_FUTURE) in _note_kinds(ahead)
+    # A window that ends later today reaches past this moment too; an open end does not.
+    assert "window_future" in dict(_note_kinds(search_past(app, "zebra", "2005", str(today.year))))
+    assert "window_future" not in dict(_note_kinds(search_past(app, "zebra", "2005", None)))
+
+
+def test_a_pivot_with_one_empty_side_is_noted(app: App) -> None:
+    hits = [
+        make_hit("http://a.example.com/", "local", capture="2005-03-01T00:00:00Z"),
+        make_hit("http://b.example.org/", "local", capture="2005-09-01T00:00:00Z"),
+    ]
+    app.lanes = ready(FakeLane("local", hits))  # type: ignore[attr-defined]
+    assert "before_after" not in dict(_note_kinds(search_past(app, "zebra", "2005", "2005")))
+    both = search_past(app, "zebra", "2005", "2005", pivot="2005-06-01")
+    assert "before_after" not in dict(_note_kinds(both))
+    late = search_past(app, "zebra", "2005", "2005", pivot="2005-02-01")
+    assert _note_kinds(late).count(("before_after", search_module.NOTE_NOTHING_BEFORE)) == 1
+    early = search_past(app, "zebra", "2005", "2005", pivot="2005-12-01")
+    assert ("before_after", search_module.NOTE_NOTHING_AFTER) in _note_kinds(early)
+    app.lanes = ready(FakeLane("local", []))  # type: ignore[attr-defined]
+    none = [text for kind, text in _note_kinds(search_past(app, "zebra", "2005", "2005", pivot="2005-06"))
+            if kind == "before_after"]  # fmt: skip
+    assert none == [search_module.NOTE_NOTHING_BEFORE, search_module.NOTE_NOTHING_AFTER]
+
+
+@pytest.mark.parametrize("pivot", ["not a date", 2005.5, True, "2005-13"])
+def test_an_unreadable_pivot_is_a_bad_request(app: App, pivot: object) -> None:
+    app.lanes = ready(FakeLane("local", []))  # type: ignore[attr-defined]
+    result = search_past(app, "zebra", "2005", "2005", pivot=pivot)  # type: ignore[arg-type]
+    assert result["ok"] is False and result["error"]["kind"] == "bad_request"

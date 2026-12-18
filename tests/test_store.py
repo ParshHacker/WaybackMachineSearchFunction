@@ -376,7 +376,11 @@ def test_fixture_warc_is_readable(store: Store) -> None:
             record.content_stream().read()
     assert [kind for kind, _ in found] == ["warcinfo", "response", "response"]
 
-    blog = store.read_warc_record(TINY_WARC, found[1][1])  # an absolute path is read as is
+    # An absolute path is read when it lies under warc_root (or an external root).
+    held = store.cfg.warc_root / "fixture" / TINY_WARC.name
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_bytes(TINY_WARC.read_bytes())
+    blog = store.read_warc_record(held, found[1][1])
     assert blog["status"] == 200
     assert blog["body"] == generator.BLOG_HTML
     assert blog["warc_headers"]["WARC-Target-URI"] == generator.BLOG_URL
@@ -386,12 +390,12 @@ def test_fixture_warc_is_readable(store: Store) -> None:
     assert blog["warc_headers"]["WARC-Payload-Digest"] == "sha1:" + sha1_b32(generator.BLOG_HTML)
     assert warc_dates(TINY_WARC, found[1][1]) == [generator.BLOG_DATE]
 
-    home = store.read_warc_record(TINY_WARC, found[2][1])
+    home = store.read_warc_record(held, found[2][1])
     assert home["body"] == generator.HOME_HTML
     assert home["warc_headers"]["WARC-Date"] == generator.HOME_DATE
 
     with pytest.raises(ValueError):
-        store.read_warc_record(TINY_WARC, TINY_WARC.stat().st_size)  # past the last record
+        store.read_warc_record(held, held.stat().st_size)  # past the last record
 
 
 def test_fixture_matches_its_generator(tmp_path: Path) -> None:
@@ -2568,3 +2572,60 @@ def test_held_captures_lists_rows_and_sightings_oldest_first(store: Store, cfg: 
         assert ledger.is_excluded(url)
     finally:
         ledger.close()
+
+
+# ----------------------------------------- deferred review findings (gates-09, gates-10)
+
+
+def test_a_purged_page_leaves_no_word_in_the_database_file(store: Store, cfg: Config) -> None:
+    for n in range(30):
+        store.add_page(
+            Page(url=f"http://example.com/p{n}", host="", source="wayback",
+                 capture_ts="2005-03-01T00:00:00Z"),
+            f"ordinary page number {n}",
+        )  # fmt: skip
+    store.add_page(
+        Page(url="http://example.com/private/a", host="", source="wayback",
+             capture_ts="2005-03-01T00:00:00Z"),
+        "zzfirstmark zzlastmark zzstreetmark",
+    )  # fmt: skip
+    report = store.purge(lambda url, ts: url == "http://example.com/private/a")
+    assert report["pages"] == 1
+    assert store.search_fts("zzfirstmark") == []
+    assert len(store.search_fts("ordinary", limit=50)) == 30  # the index still answers
+    store.close()
+    data = b"".join(p.read_bytes() for p in cfg.db_path.parent.glob(cfg.db_path.name + "*"))
+    for word in (b"zzfirstmark", b"lastmark", b"streetmark"):
+        assert word not in data
+
+
+def test_a_page_stored_after_a_purge_is_found_and_can_be_purged_too(
+    store: Store, cfg: Config
+) -> None:
+    def add(url: str, text: str) -> None:
+        store.add_page(
+            Page(url=url, host="", source="wayback", capture_ts="2005-03-01T00:00:00Z"), text
+        )
+
+    add("http://example.com/one", "qqfirstword stays out")
+    assert store.purge(lambda url, ts: url.endswith("/one"))["pages"] == 1
+    add("http://example.com/two", "qqsecondword comes later")
+    assert [page.url for page in store.search_fts("qqsecondword")] == ["http://example.com/two"]
+    assert store.purge(lambda url, ts: url.endswith("/two"))["pages"] == 1
+    store.close()
+    data = b"".join(p.read_bytes() for p in cfg.db_path.parent.glob(cfg.db_path.name + "*"))
+    assert b"qqfirstword" not in data and b"qqsecondword" not in data
+
+
+def test_a_purge_also_drops_links_that_name_the_excluded_address(store: Store) -> None:
+    kept, _ = store.add_page(
+        Page(url="http://kept.example.org/blog", host="", source="wayback",
+             capture_ts="2005-03-01T00:00:00Z"),
+        "a kept page",
+        outlinks=["http://excluded.example.com/private/a", "http://other.example.net/"],
+        blogroll=["http://excluded.example.com/"],
+    )  # fmt: skip
+    report = store.purge(lambda url, ts: "excluded.example.com" in url)
+    assert report["pages"] == 0 and report["links"] == 2
+    assert store.links_for(kept) == ["http://other.example.net/"]
+    assert store.get_page(kept) is not None  # the page that named it stays

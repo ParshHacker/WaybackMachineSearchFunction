@@ -906,7 +906,7 @@ def test_coverage_names_a_switched_off_commoncrawl(cfg: Config, clock: FakeClock
         {"url": ""},
         {"url": "www.example.com/a"},
         {"url": "ftp://www.example.com/a"},
-        {"url": "https:///nohost"},
+        {"url": "https://:443/nohost"},
         {"url": 7},
         {"when": "2005-13"},
         {"when": 1.5},

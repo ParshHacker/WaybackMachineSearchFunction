@@ -33,14 +33,13 @@ Nothing here reads files, the clock or the network.
 
 from __future__ import annotations
 
-import hashlib
 import re
-import unicodedata
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pastsearch.openexport.detect import FAMILIES, TIERS
+from pastsearch.textsig import SHINGLE_WORDS, SIMHASH_BITS, hamming, simhash64
 
 __all__ = [
     "BANDS",
@@ -57,8 +56,7 @@ __all__ = [
     "simhash64",
 ]
 
-SIMHASH_BITS: int = 64
-SHINGLE_WORDS: int = 5
+# simhash64, hamming, SIMHASH_BITS and SHINGLE_WORDS are pastsearch.textsig's, re-exported here.
 MAX_DISTANCE: int = 3
 BANDS: int = 4  # 16-bit bands: two hashes within distance 3 share one band
 
@@ -66,9 +64,7 @@ _DESTINATIONS: tuple[str, ...] = ("open", "sharealike", "dropped")
 _DECISION_REASONS: tuple[str, ...] = ("cluster_restricted", "missing_verdict")
 _BAND_BITS = SIMHASH_BITS // BANDS
 _BAND_MASK = (1 << _BAND_BITS) - 1
-_HASH_LIMIT = 1 << SIMHASH_BITS
 _TS14_RE = re.compile(r"[0-9]{14}")
-_WORD_RE = re.compile(r"\w+")
 
 
 def _require_text(value: object, what: str) -> str:
@@ -185,52 +181,6 @@ class ClusterDecision:
                 raise ValueError("a dropped cluster has no row and one of the drop reasons")
         elif not isinstance(self.row, ClusterPage) or self.reason is not None:
             raise ValueError("a kept cluster has its earliest page as row and no reason")
-
-
-def simhash64(text: str) -> int | None:
-    """The 64-bit simhash of ``text`` over word 5-shingles (contract section 4.3).
-
-    Tokens are the ``\\w+`` runs of the NFKC-normalised, case-folded text.
-    Shingles are runs of SHINGLE_WORDS tokens joined by one space; with 1 to 4
-    tokens there is one shingle of all of them, and with none the result is
-    None. Each distinct shingle votes with its count on the 64 bits of its
-    8-byte BLAKE2b hash. A non-string raises ValueError.
-    """
-    text = _require_text(text, "text")
-    tokens = _WORD_RE.findall(unicodedata.normalize("NFKC", text).casefold())
-    if not tokens:
-        return None
-    if len(tokens) < SHINGLE_WORDS:
-        shingles = [" ".join(tokens)]
-    else:
-        shingles = [
-            " ".join(tokens[i : i + SHINGLE_WORDS]) for i in range(len(tokens) - SHINGLE_WORDS + 1)
-        ]
-    votes = [0] * SIMHASH_BITS
-    for shingle, weight in Counter(shingles).items():
-        digest = hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest()
-        value = int.from_bytes(digest, "big")
-        for bit in range(SIMHASH_BITS):
-            if (value >> bit) & 1:
-                votes[bit] += weight
-            else:
-                votes[bit] -= weight
-    return sum(1 << bit for bit in range(SIMHASH_BITS) if votes[bit] > 0)
-
-
-def _require_hash(value: object, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < _HASH_LIMIT:
-        raise ValueError(f"{what} must be an int from 0 to 2**64 - 1")
-    return value
-
-
-def hamming(a: int, b: int) -> int:
-    """The number of bits in which two 64-bit hashes differ.
-
-    Each argument must be an int from 0 to 2**64 - 1 (not a bool), else
-    ValueError.
-    """
-    return (_require_hash(a, "a") ^ _require_hash(b, "b")).bit_count()
 
 
 class _UnionFind:

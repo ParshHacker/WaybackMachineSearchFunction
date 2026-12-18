@@ -124,9 +124,12 @@ _COUNT_KEYS = ("records", "pages_added", "pages_existing", "excluded", "not_html
 class InputNotDeclared(ValueError):
     """A run named an input that is not declared and did not give its source id and licence.
 
-    A ``ValueError``, so a caller's envelope reports it as ``bad_request``.
-    Nothing has been written when it is raised.
+    Its ``error_kind`` is ``bad_request``, so an envelope reports it as one with
+    its text, which is fixed and names nothing of the install. Nothing has
+    been written when it is raised.
     """
+
+    error_kind = "bad_request"
 
 
 @dataclass

@@ -40,7 +40,16 @@ never builds the rest:
     The plan of every search lane for a mode (``pastsearch.lanes.build``); the
     lanes are built on every call and open nothing until they search.
 
-Both are imported inside the attribute, so ``app.py`` stays importable while a
+``profiles()``, ``llm(profile_id=None)`` and ``verifier()``
+    The model profiles of this install (``pastsearch.ai.profile``), a client
+    for one profile's model server (``pastsearch.ai.llm.LLM``) and the claim
+    verifier the librarian profile names (``pastsearch.ai.verify.Verifier``).
+    The profiles are read once; every client is closed with the App. A model
+    server is not an archive: its client is the one HTTP client outside
+    ``Net``, it is built only when a caller asks for a model, and a profile
+    that does not fit the mode is refused before any client exists.
+
+All of these are imported inside the attribute, so ``app.py`` stays importable while a
 lane module fails to import. A test may assign either on the instance
 (``app.wayback = stand_in``) to replace it. A part added later that holds a
 resource of its own (a DuckDB connection, a thread pool) registers its clean-up
@@ -73,6 +82,9 @@ from pastsearch.net import DAILY_NAMES, ArchiveLock, Net
 from pastsearch.store import Store
 
 if TYPE_CHECKING:
+    from pastsearch.ai.llm import LLM
+    from pastsearch.ai.profile import Profile
+    from pastsearch.ai.verify import Verifier
     from pastsearch.lanes import LanePlan
     from pastsearch.wayback import Wayback
 
@@ -240,6 +252,8 @@ class App:
         self._lock = threading.Lock()
         self._closers: list[Callable[[], object]] = []
         self._closed = False
+        self._profiles: Mapping[str, Profile] | None = None
+        self._llms: dict[str, LLM] = {}
         # The licence manifest is plain data: read it first, so a bad one opens nothing.
         self.sources: Mapping[str, Mapping[str, Any]] = _frozen_sources(
             load_sources(self.cfg.sources_path)
@@ -310,6 +324,97 @@ class App:
         from pastsearch.lanes import build
 
         return build(self, mode, names)
+
+    # ------------------------------------------------------- model profiles
+
+    def profiles(self) -> Mapping[str, Profile]:
+        """Every model profile of this install, by profile id; read once and kept.
+
+        ``ai.profile.load_all(cfg.profiles_dir)`` (None: the examples packaged
+        with pastsearch), as a read-only mapping. ``ValueError`` when the
+        folder or a file in it is refused; nothing is kept then, so the next
+        call reads again. Opens no connection.
+        """
+        with self._lock:
+            if self._profiles is not None:
+                return self._profiles
+        from pastsearch.ai.profile import load_all
+
+        loaded = MappingProxyType(dict(load_all(self.cfg.profiles_dir)))
+        with self._lock:
+            if self._profiles is None:
+                self._profiles = loaded
+            return self._profiles
+
+    def profile(self, profile_id: str | None = None) -> Profile:
+        """One profile: ``profile_id``, else ``cfg.default_profile_id``, else the only one.
+
+        ``ValueError`` for an id that names no profile, and when no id is
+        given, none is configured and the install has more or fewer than one
+        profile.
+        """
+        profiles = self.profiles()
+        wanted = profile_id if profile_id is not None else self.cfg.default_profile_id
+        if wanted is None:
+            if len(profiles) != 1:
+                raise ValueError(
+                    "no profile was named and default_profile_id is not set; "
+                    f"known profiles are: {', '.join(profiles) or 'none'}"
+                )
+            return next(iter(profiles.values()))
+        if not isinstance(wanted, str) or wanted not in profiles:
+            raise ValueError(
+                f"unknown profile; known profiles are: {', '.join(profiles) or 'none'}"
+            )
+        return profiles[wanted]
+
+    def llm(self, profile_id: str | None = None) -> LLM:
+        """The client for one profile's model server, for ``cfg.mode``; one per profile.
+
+        ``ai.llm.LLM(self.profile(profile_id), mode=cfg.mode)``, kept for the
+        life of the App and closed with it. Raises what ``profile`` and
+        ``LLM`` raise: ``ValueError`` for an unknown profile or one with no
+        endpoint, ``ProfileRefused`` when the profile may not be used in this
+        mode (a remote model in shared mode, for one). ``RuntimeError`` once
+        the App is closed. Building the client sends nothing.
+        """
+        from pastsearch.ai.llm import LLM
+
+        chosen = self.profile(profile_id)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the App is closed")
+            held = self._llms.get(chosen.profile_id)
+            if held is not None:
+                return held
+            client = LLM(chosen, mode=self.cfg.mode)
+            self._llms[chosen.profile_id] = client
+            self._closers.append(client.close)
+            return client
+
+    def verifier(self, profile_id: str | None = None) -> Verifier | None:
+        """The claim verifier the librarian profile names, or None when it names none.
+
+        The librarian profile is ``self.profile(profile_id)``; its
+        ``citation.verifier_profile_id`` names the verifier's own profile.
+        The result is ``ai.verify.Verifier.from_profile`` of that profile with
+        ``cfg.verify_supported_threshold`` and ``cfg.verify_partial_threshold``;
+        a verifier that is a model endpoint gets its client from ``self.llm``,
+        so it is closed with the App. Raises what ``profile``, ``llm`` and
+        ``from_profile`` raise. Loads no model and sends nothing.
+        """
+        from pastsearch.ai.verify import Verifier
+
+        librarian = self.profile(profile_id)
+        verifier_id = librarian.citation.verifier_profile_id
+        if verifier_id is None:
+            return None
+        return Verifier.from_profile(
+            self.profile(verifier_id),
+            llm_factory=lambda chosen: self.llm(chosen.profile_id),
+            supported=self.cfg.verify_supported_threshold,
+            partial=self.cfg.verify_partial_threshold,
+        )
 
     # ------------------------------------------------------------- lifecycle
 

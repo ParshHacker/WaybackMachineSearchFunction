@@ -421,7 +421,7 @@ def test_records_without_a_usable_url_or_capture_time_are_bad_records(
     bad = [
         Rec("http://www.example.com/undated", html("undated"), when=None),
         Rec("http://www.example.com/garbled", html("garbled"), when="sometime last spring"),
-        Rec("http:///no-host.html", html("no host")),
+        Rec("http://:80/no-host.html", html("no host")),
     ]
     # warcio reads no HTTP headers for another scheme, so this one is not HTML at all.
     ftp = Rec("ftp://files.example.com/page.html", html("ftp"))

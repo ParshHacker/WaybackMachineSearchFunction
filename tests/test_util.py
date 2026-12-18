@@ -585,3 +585,28 @@ def test_unwrap_archive_url(replay: str, original: str) -> None:
 )
 def test_unwrap_archive_url_leaves_other_urls_alone(url: str) -> None:
     assert unwrap_archive_url(url) == url
+
+
+# ------------------------------- deferred review findings (parts of gates-01, truth-14)
+
+
+@pytest.mark.parametrize("control", ["\t", "\r", "\n"])
+def test_unwrap_never_raises_on_a_control_character_in_the_host(control: str) -> None:
+    assert unwrap_archive_url(f"http://exa{control}mple.net/x") == f"http://exa{control}mple.net/x"
+
+
+@pytest.mark.parametrize("control", ["\t", "\r", "\n"])
+def test_unwrap_still_unwraps_a_replay_link_with_a_control_character(control: str) -> None:
+    wrapped = f"https://web.archive.org/web/2005{control}0301000000/http://example.net/x"
+    assert unwrap_archive_url(wrapped) == "http://example.net/x"
+    inner = f"https://web.archive.org/web/20050301000000/http://exa{control}mple.net/x"
+    assert unwrap_archive_url(inner) == "http://example.net/x"
+
+
+def test_one_slash_after_the_scheme_is_read_as_two() -> None:
+    assert host_of("http:/example.com/a") == "example.com"
+    assert host_of("https:///example.com/a") == "example.com"
+    assert host_of("HTTP:/Example.COM/a") == "example.com"
+    assert url_key("http:/example.com/a") == url_key("http://example.com/a")
+    # Only http and https are repaired; a path that merely holds a colon is left alone.
+    assert host_of("example.com/a:/b") == "example.com"

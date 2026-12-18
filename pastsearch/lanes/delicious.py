@@ -195,23 +195,53 @@ def _top_tags(counts: list[tuple[str, int]], n: int = TOP_TAGS) -> list[str]:
     return [tag for tag, _ in ranked if not _PERSON_TAG_RE.match(tag)][:n]
 
 
+_YEAR_FOLDER_RE = re.compile(r"/year=(-?[0-9]{1,6})/[^/]+$")
+
+
+def _in_years(files: list[str], first: int | None, last: int | None) -> list[str]:
+    """The files whose own ``year=YYYY`` folder lies in ``first..last`` (None: open).
+
+    Only the folder a file sits in is read, never a folder further up the
+    path. A file whose folder names no year is kept; ``ts`` decides its rows.
+    """
+    kept: list[str] = []
+    for name in files:
+        found = _YEAR_FOLDER_RE.search(name)
+        year = int(found.group(1)) if found else None
+        if year is not None and (
+            (first is not None and year < first) or (last is not None and year > last)
+        ):
+            continue
+        kept.append(name)
+    return kept
+
+
 def _bookmarks(files: list[str], window: Window) -> tuple[str, dict[str, Any]]:
     """A FROM-WHERE source of the bookmark rows inside ``window``, and its parameters.
 
-    The year partition prunes files; ``ts`` (Unix seconds) decides.
+    The year folders prune files here, in Python; ``ts`` (Unix seconds)
+    decides. The files are read with ``hive_partitioning = false``: with it
+    on, DuckDB reads every ``name=value`` folder anywhere in a path as a
+    column, so a data root under a folder named like ``url=x`` or ``ts=1``
+    would replace that column of every row. When no file is in the window's
+    years one file is still read (DuckDB refuses an empty list) and ``ts``
+    leaves none of its rows.
     """
-    params: dict[str, Any] = {"files": files}
     where = ["true"]
+    params: dict[str, Any] = {}
+    first = last = None
     start, end = window.epoch()
     if start is not None and window.start is not None:
-        where += ["year >= $y0", "ts >= $t0"]
-        params.update(y0=window.start.year, t0=start)
+        where.append("ts >= $t0")
+        params.update(t0=start)
+        first = window.start.year
     if end is not None and window.end is not None:
-        where += ["year <= $y1", "ts <= $t1"]
-        params.update(y1=window.end.year, t1=end)
-    source = (
-        "read_parquet($files::VARCHAR[], hive_partitioning = true, "
-        "hive_types = {'year': INTEGER}) WHERE " + " AND ".join(where)
+        where.append("ts <= $t1")
+        params.update(t1=end)
+        last = window.end.year
+    params["files"] = _in_years(files, first, last) or files[:1]
+    source = "read_parquet($files::VARCHAR[], hive_partitioning = false) WHERE " + " AND ".join(
+        where
     )
     return source, params
 
@@ -260,6 +290,7 @@ def _reader(files: list[Path]) -> str:
             "store_rejects = true",
             "rejects_table = 'ps_rejects'",
             "rejects_scan = 'ps_reject_scans'",
+            "hive_partitioning = false",
         ]
     )
     return f"read_csv([{listed}], {options})"
@@ -288,7 +319,7 @@ def _read_ndjson(path: Path, columns: Sequence[str]) -> str:
     spec = ", ".join(f"{name}: 'VARCHAR'" for name in columns)
     return (
         f"read_json({_sql_str(path.resolve().as_posix())}, "
-        f"format = 'newline_delimited', columns = {{{spec}}})"
+        f"format = 'newline_delimited', columns = {{{spec}}}, hive_partitioning = false)"
     )
 
 

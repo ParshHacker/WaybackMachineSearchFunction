@@ -5,9 +5,12 @@ Pure functions: nothing here touches the network, the disk or a clock.
 
 from __future__ import annotations
 
+import binascii
+import datetime as datetime_module
 import json
 import math
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 import pytest
@@ -19,6 +22,9 @@ from pastsearch.envelope import (
     ERROR_KINDS,
     HTTP_STATUS,
     MAX_MESSAGE_CHARS,
+    UNREADABLE_CONTEXT,
+    BadRequest,
+    as_bad_request,
     error,
     error_kind_of,
     from_exception,
@@ -318,7 +324,8 @@ def test_http_status_refuses_what_is_not_an_envelope(envelope: object) -> None:
         (CapExceeded("per-answer cap of 6 reached", cap=6, used=6), "cap_exceeded", None),
         (ArchiveBusy("another pastsearch process holds the lock"), "archive_busy", None),
         (NetError("GET timed out", url="https://example.net/", timed_out=True), "timeout", None),
-        (ValueError("date_from must be a date, got 'soon'"), "bad_request", None),
+        (BadRequest("date_from must be a date, got 'soon'"), "bad_request", None),
+        (ValueError("date_from must be a date, got 'soon'"), "internal", None),
         (NetError("GET failed (ConnectError)", url="https://example.net/"), "internal", None),
         (NetError("body too big", url="https://example.net/", too_large=True), "internal", None),
         (PastsearchError("something on purpose"), "internal", None),
@@ -340,13 +347,94 @@ def test_from_exception_maps_each_exception(
     roundtrip(env)
 
 
-def test_a_bad_request_keeps_the_value_error_text_on_one_line() -> None:
-    env = from_exception(ValueError("date_from must be a date,\ngot 'soon'"))
+def test_a_bad_request_keeps_its_text_on_one_line() -> None:
+    env = from_exception(BadRequest("date_from must be a date,\ngot 'soon'"))
     assert env["error"]["message"] == "date_from must be a date, got 'soon'"
+    assert http_status(env) == 400
 
 
 def test_a_bad_request_with_no_text_still_has_a_message() -> None:
-    assert from_exception(ValueError())["error"]["message"]
+    assert from_exception(BadRequest())["error"]["message"] == "The request was not valid."
+    assert from_exception(ValueError())["error"]["message"] == "Internal error."
+
+
+# Review finding truth-11: the text of a ValueError is shown only for a class that opts in.
+
+
+def test_a_library_value_error_never_shows_its_text() -> None:
+    try:
+        PurePosixPath("/srv/operator-data/warc/2026/a.warc.gz").relative_to("/srv/other")
+    except ValueError as exc:
+        caught = exc
+    envelope = from_exception(caught)
+    assert envelope["error"]["kind"] == "internal"
+    assert "/srv/operator-data" not in json.dumps(envelope)
+    try:
+        int("secret-token-abc123")
+    except ValueError as exc:
+        caught = exc
+    assert "secret-token-abc123" not in json.dumps(from_exception(caught))
+    assert http_status(from_exception(caught)) == 500
+
+
+def test_value_error_subclasses_without_a_kind_are_internal() -> None:
+    for exc in (binascii.Error("Incorrect padding " + SECRET), UnicodeError(SECRET)):
+        env = from_exception(exc)
+        assert env["error"]["kind"] == "internal" and SECRET not in roundtrip(env)
+
+
+def test_as_bad_request_converts_only_a_plain_value_error() -> None:
+    plain = as_bad_request(ValueError("limit must be from 1 to 100"))
+    assert isinstance(plain, BadRequest) and isinstance(plain, ValueError)
+    assert from_exception(plain)["error"] == {
+        "kind": "bad_request",
+        "message": "limit must be from 1 to 100",
+        "retry_after_s": None,
+    }
+    for other in (
+        UnicodeError("x"),
+        json.JSONDecodeError("Expecting value", "{", 0),
+        binascii.Error("x"),
+        RuntimeError("x"),
+        Offline("x"),
+        BadRequest("already one"),
+    ):
+        assert as_bad_request(other) is other
+
+
+# Review finding truth-12: the error path itself must not fail.
+
+
+def test_from_exception_itself_never_raises() -> None:
+    class Odd(Exception):
+        error_kind = "bad_request"
+
+        def __str__(self) -> str:
+            raise RuntimeError("no text")
+
+    envelope = from_exception(ValueError("x"), request={"when": datetime_module.date(2009, 1, 1)})
+    assert envelope["ok"] is False
+    assert envelope["request"] is None and envelope["coverage"] is None
+    assert envelope["warnings"] == [UNREADABLE_CONTEXT]
+    roundtrip(envelope)
+    capped = from_exception(CapExceeded("cap", cap=None))  # type: ignore[arg-type]
+    assert capped["ok"] is False
+    assert capped["error"]["message"] == "This answer may make no archive requests."
+    odd = from_exception(Odd())
+    assert odd["ok"] is False
+    assert odd["error"] == {
+        "kind": "bad_request",
+        "message": "The request was not valid.",
+        "retry_after_s": None,
+    }
+
+
+def test_an_unreadable_coverage_is_left_out_of_the_error_envelope() -> None:
+    envelope = from_exception(RuntimeError("x"), coverage=object(), request={"q": "zebra"})
+    assert envelope["coverage"] is None and envelope["request"] is None
+    assert envelope["warnings"] == [UNREADABLE_CONTEXT]
+    plain = from_exception(RuntimeError("x"), coverage={"lanes": []}, request={"q": "zebra"})
+    assert plain["warnings"] == [] and plain["request"] == {"q": "zebra"}
 
 
 def test_rate_limited_names_the_host_and_the_wait() -> None:
@@ -401,6 +489,7 @@ def test_an_error_envelope_never_leaks_the_text_of_an_unexpected_exception(
 def test_parse_failures_of_upstream_data_are_internal_not_bad_requests(exc: ValueError) -> None:
     # Both are ValueErrors, but they come from reading data, not from the caller's arguments.
     assert from_exception(exc)["error"]["kind"] == "internal"
+    assert from_exception(as_bad_request(exc))["error"]["kind"] == "internal"
 
 
 class _BudgetExhausted(PastsearchError):

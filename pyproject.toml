@@ -1,12 +1,16 @@
 [build-system]
-requires = ["setuptools>=69"]
+# 77 is the first setuptools that reads the licence expression and licence files below.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pastsearch"
 dynamic = ["version"]
 description = "Ask the past by topic: a discovery layer over the Wayback Machine, with a local WARC and full-text store."
+readme = "README.md"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 keywords = ["wayback machine", "web archive", "warc", "search", "mcp"]
 classifiers = [
     "Programming Language :: Python :: 3",

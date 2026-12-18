@@ -20,6 +20,12 @@ from pastsearch.config import (
     MAX_DAILY_LANE_REQUESTS,
     MAX_DAILY_WAYBACK_REQUESTS,
     MAX_LANE_PER_SECOND,
+    MAX_QUOTE_FRACTION,
+    MAX_QUOTE_WORDS,
+    MAX_QUOTES_PER_RESULT,
+    MAX_QUOTES_PER_VOICE,
+    MAX_RECHECK_DAYS,
+    MAX_SIMHASH_DISTANCE,
     MODES,
     PACKAGED_SOURCES_PATH,
     TOKEN_ENV,
@@ -637,6 +643,15 @@ ALL_FIELDS = (
     "enable_delicious",
     "daily_lane_requests",  # Build 2
     "agent_model",  # Build 2
+    "profiles_dir",  # the side modules (Track B)
+    "default_profile_id",
+    "verify_supported_threshold",
+    "verify_partial_threshold",
+    "evidence_root",
+    "ai_agents_max_age_days",
+    "recheck_max_age_hours",
+    "recheck_live_per_host",
+    "simhash_max_distance",
 )
 
 EXPECTED_PLANS = {
@@ -926,14 +941,15 @@ def test_new_boundary_values_are_accepted() -> None:
     high = Config(
         bind_port=65535,
         daily_wayback_requests=50000,
-        quote_max_fraction=1.0,
-        quote_max_words=10_000,
+        quote_max_fraction=0.10,
+        quote_max_words=25,
+        recheck_days=365,
         arquivo_per_second=5.0,
         hn_per_second=5,
         commoncrawl_per_second=5.0,
     )
     assert high.bind_port == 65535 and high.daily_wayback_requests == 50000
-    assert high.quote_max_fraction == 1.0 and high.hn_per_second == 5
+    assert high.quote_max_fraction == 0.10 and high.hn_per_second == 5
 
 
 # ------------------------------------------------------- new fields from YAML
@@ -963,8 +979,8 @@ plans:
   partner: {{per_minute: 90, per_day: 9000}}
 quote_max_words: 20
 quote_max_fraction: 0.05
-quotes_per_result: 2
-quotes_per_voice: 4
+quotes_per_result: 1
+quotes_per_voice: 2
 recheck_days: 14
 arquivo_per_second: 0.5
 hn_per_second: 2
@@ -991,8 +1007,8 @@ enable_delicious: false
     }
     assert c.quote_max_words == 20
     assert c.quote_max_fraction == 0.05
-    assert c.quotes_per_result == 2
-    assert c.quotes_per_voice == 4
+    assert c.quotes_per_result == 1
+    assert c.quotes_per_voice == 2
     assert c.recheck_days == 14
     assert c.arquivo_per_second == 0.5
     assert c.hn_per_second == 2.0 and isinstance(c.hn_per_second, float)
@@ -1069,9 +1085,9 @@ def test_new_fields_from_env(tmp_path: Path) -> None:
             "PASTSEARCH_KEYS_DB_PATH": str(tmp_path / "k.db"),
             "PASTSEARCH_SOURCES_PATH": str(tmp_path / "s.json"),
             "PASTSEARCH_QUOTE_MAX_WORDS": "15",
-            "PASTSEARCH_QUOTE_MAX_FRACTION": "0.2",
-            "PASTSEARCH_QUOTES_PER_RESULT": "2",
-            "PASTSEARCH_QUOTES_PER_VOICE": "5",
+            "PASTSEARCH_QUOTE_MAX_FRACTION": "0.02",
+            "PASTSEARCH_QUOTES_PER_RESULT": "1",
+            "PASTSEARCH_QUOTES_PER_VOICE": "2",
             "PASTSEARCH_RECHECK_DAYS": "60",
             "PASTSEARCH_ARQUIVO_PER_SECOND": "0.5",
             "PASTSEARCH_HN_PER_SECOND": "5",
@@ -1091,9 +1107,9 @@ def test_new_fields_from_env(tmp_path: Path) -> None:
     assert c.keys_db_path == tmp_path / "k.db"
     assert c.sources_path == tmp_path / "s.json"
     assert c.quote_max_words == 15
-    assert c.quote_max_fraction == 0.2
-    assert c.quotes_per_result == 2
-    assert c.quotes_per_voice == 5
+    assert c.quote_max_fraction == 0.02
+    assert c.quotes_per_result == 1
+    assert c.quotes_per_voice == 2
     assert c.recheck_days == 60
     assert c.arquivo_per_second == 0.5
     assert c.hn_per_second == 5.0
@@ -1399,3 +1415,116 @@ def test_agent_model_limits_are_inclusive() -> None:
 def test_a_bad_agent_model_from_the_environment_is_refused() -> None:
     with pytest.raises(ValueError, match="agent_model"):
         load_config(env={"PASTSEARCH_AGENT_MODEL": "model (beta)"})
+
+
+# ------------------------------------------- quote ceilings (review finding gates-16)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"quote_max_words": 26},
+        {"quote_max_fraction": 0.11},
+        {"quotes_per_result": 2},
+        {"quotes_per_voice": 4},
+        {"recheck_days": 10**9},
+        {"recheck_days": 366},
+    ],
+)
+def test_a_configuration_may_quote_less_never_more(changes: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        Config(**changes)
+
+
+def test_the_quote_ceilings_are_the_defaults() -> None:
+    c = Config()
+    assert (c.quote_max_words, c.quote_max_fraction) == (MAX_QUOTE_WORDS, MAX_QUOTE_FRACTION)
+    assert (c.quotes_per_result, c.quotes_per_voice) == (
+        MAX_QUOTES_PER_RESULT,
+        MAX_QUOTES_PER_VOICE,
+    )
+    assert Config(recheck_days=MAX_RECHECK_DAYS).recheck_days == 365
+    with pytest.raises(ValueError, match="quote_max_words"):
+        load_config(env={"PASTSEARCH_QUOTE_MAX_WORDS": "1000000"})
+
+
+# ------------------------------------------------ the side modules' settings
+
+
+def test_side_module_defaults(tmp_path: Path) -> None:
+    c = Config(archive_root=tmp_path)
+    assert c.profiles_dir is None and c.default_profile_id is None
+    assert c.verify_supported_threshold == 0.5 and c.verify_partial_threshold == 0.25
+    assert c.evidence_root == tmp_path / "pastsearch" / "evidence"
+    assert c.ai_agents_max_age_days == 180
+    assert c.recheck_max_age_hours == 24
+    assert c.recheck_live_per_host == 3
+    assert c.simhash_max_distance == MAX_SIMHASH_DISTANCE == 3
+    moved = Config(archive_root=tmp_path, data_root=tmp_path / "d")
+    assert moved.evidence_root == tmp_path / "d" / "evidence"
+    assert Config(evidence_root=tmp_path / "e").evidence_root == tmp_path / "e"
+
+
+def test_side_module_settings_from_yaml_and_env(tmp_path: Path) -> None:
+    path = write_yaml(
+        tmp_path,
+        f"""
+profiles_dir: '{(tmp_path / "profiles").as_posix()}'
+default_profile_id: librarian
+verify_supported_threshold: 0.7
+verify_partial_threshold: 0.3
+simhash_max_distance: 2
+""",
+    )
+    c = load_config(path, env={})
+    assert c.profiles_dir == tmp_path / "profiles"
+    assert c.default_profile_id == "librarian"
+    assert (c.verify_supported_threshold, c.verify_partial_threshold) == (0.7, 0.3)
+    assert c.simhash_max_distance == 2
+    c = load_config(
+        env={
+            "PASTSEARCH_EVIDENCE_ROOT": str(tmp_path / "ev"),
+            "PASTSEARCH_DEFAULT_PROFILE_ID": " small ",
+            "PASTSEARCH_AI_AGENTS_MAX_AGE_DAYS": "30",
+            "PASTSEARCH_RECHECK_MAX_AGE_HOURS": "6",
+            "PASTSEARCH_RECHECK_LIVE_PER_HOST": "0",
+            "PASTSEARCH_VERIFY_SUPPORTED_THRESHOLD": "1",
+            "PASTSEARCH_VERIFY_PARTIAL_THRESHOLD": "0",
+        }
+    )
+    assert c.evidence_root == tmp_path / "ev"
+    assert c.default_profile_id == "small"
+    assert (c.ai_agents_max_age_days, c.recheck_max_age_hours) == (30, 6)
+    assert c.recheck_live_per_host == 0
+    assert (c.verify_supported_threshold, c.verify_partial_threshold) == (1.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"verify_partial_threshold": 0.6}, "verify_partial_threshold"),  # above supported
+        ({"verify_supported_threshold": 0.2}, "verify_partial_threshold"),
+        ({"verify_supported_threshold": 1.01}, "verify_supported_threshold"),
+        ({"verify_partial_threshold": -0.01}, "verify_partial_threshold"),
+        ({"verify_supported_threshold": float("nan")}, "verify_supported_threshold"),
+        ({"verify_partial_threshold": "0.2"}, "verify_partial_threshold"),
+        ({"verify_supported_threshold": True}, "verify_supported_threshold"),
+        ({"simhash_max_distance": 4}, "simhash_max_distance"),
+        ({"simhash_max_distance": -1}, "simhash_max_distance"),
+        ({"simhash_max_distance": 2.0}, "simhash_max_distance"),
+        ({"ai_agents_max_age_days": 0}, "ai_agents_max_age_days"),
+        ({"recheck_max_age_hours": 0}, "recheck_max_age_hours"),
+        ({"recheck_live_per_host": -1}, "recheck_live_per_host"),
+        ({"default_profile_id": 3}, "default_profile_id"),
+    ],
+)
+def test_bad_side_module_settings_are_refused(changes: dict[str, object], field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        Config(**changes)
+
+
+def test_equal_thresholds_and_the_edges_are_accepted() -> None:
+    c = Config(verify_supported_threshold=0.4, verify_partial_threshold=0.4)
+    assert c.verify_supported_threshold == c.verify_partial_threshold == 0.4
+    assert Config(verify_supported_threshold=1, verify_partial_threshold=0)
+    assert Config(simhash_max_distance=0).simhash_max_distance == 0

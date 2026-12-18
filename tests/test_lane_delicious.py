@@ -545,3 +545,27 @@ def test_the_lane_never_touches_the_net(
     assert lane.search("zebra", "2005", "2005", 10).hits
     assert lane.co_tagged(ZEBRA, "2005", "2005")
     assert transport.requests == []
+
+
+# ------------------------------------------ a folder named like a partition (merge notes, item 41)
+
+
+def test_a_folder_named_like_a_column_changes_no_row(
+    tmp_path: Path, clock: FakeClock, transport: NoNetwork
+) -> None:
+    # DuckDB's hive partitioning reads every "name=value" folder of a path as a
+    # column, so a data root below such a folder would replace a column of every row.
+    odd = Config(
+        archive_root=tmp_path / "url=http%3A%2F%2Fwrong.example.net" / "ts=1" / "offline",
+        models_root=tmp_path / "models",
+    )
+    ingest(odd, [SAMPLE], wall_clock=clock)
+    with open_app(odd, clock, transport) as app:
+        lane = lane_of(app)
+        result = lane.search("papagaios", None, None, 10)
+        assert urls(result) == ["http://kites.example.org/"]
+        in_2005 = lane.search("zebra", "2005", "2005", 10).hits[0]
+        assert (in_2005.page.url, in_2005.evidence_count) == (ZEBRA, 3)
+        assert in_2005.evidence_date == "2005-03-01T00:00:00Z"
+        assert lane.search("zebra", "2004", "2004", 10).hits[0].evidence_count == 1
+    assert transport.requests == []

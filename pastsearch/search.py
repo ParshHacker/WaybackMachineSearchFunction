@@ -38,6 +38,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from pastsearch import envelope, net
@@ -51,13 +52,29 @@ from pastsearch.lanes import LanePlan, LaneResult, Window, finish_hits, result_f
 from pastsearch.lanes.local import LocalLane
 from pastsearch.models import Hit
 from pastsearch.net import Excluded, NotArchived, PastsearchError
-from pastsearch.util import DateLike, to_ts14, url_key
+from pastsearch.util import DateLike, parse_date, to_ts14, url_key
 from pastsearch.voice import voice_kind
 
 if TYPE_CHECKING:
     from pastsearch.app import App
 
-__all__ = ["MAX_LIMIT", "MAX_QUERY_CHARS", "REPLAY_URL", "search", "search_past"]
+__all__ = [
+    "MAX_LIMIT",
+    "MAX_QUERY_CHARS",
+    "NOTE_NOTHING_AFTER",
+    "NOTE_NOTHING_BEFORE",
+    "NOTE_WINDOW_FUTURE",
+    "REPLAY_URL",
+    "search",
+    "search_past",
+]
+
+# The fixed texts of two coverage notes (kinds "window_future" and "before_after").
+NOTE_WINDOW_FUTURE = (
+    "The period asked about runs past today, so the part after today holds nothing yet."
+)
+NOTE_NOTHING_BEFORE = "No capture from before the pivot date was found."
+NOTE_NOTHING_AFTER = "No capture from the pivot date or later was found."
 
 log = logging.getLogger("pastsearch")
 
@@ -205,6 +222,40 @@ def _record_window(cov: Coverage, window: Window) -> None:
     except ValueError:
         days = window.to_dict()
         cov.window(days["from"], days["to"])
+
+
+def _note_window_future(app: App, cov: Coverage, window: Window) -> None:
+    """Note (kind ``window_future``) that the window ends after this moment of ``app.wall_clock``."""
+    now = datetime.fromtimestamp(app.wall_clock(), UTC)
+    if window.end is not None and window.end > now:
+        cov.note("window_future", NOTE_WINDOW_FUTURE)
+
+
+def _check_pivot(pivot: DateLike) -> datetime | None:
+    """The pivot as a moment (None: no pivot asked for); ``ValueError`` when it cannot be read."""
+    if pivot is None or (isinstance(pivot, str) and not pivot.strip()):
+        return None
+    when = None if isinstance(pivot, bool | float) else parse_date(pivot)
+    if when is None:
+        raise ValueError("pivot must be a readable date")
+    return when
+
+
+def _note_before_after(cov: Coverage, hits: Sequence[Hit], pivot: datetime) -> None:
+    """Note (kind ``before_after``) each side of ``pivot`` on which no returned hit has a capture."""
+    before = after = False
+    for hit in hits:
+        captured = parse_date(hit.page.capture_ts) if hit.page.capture_ts else None
+        if captured is None:
+            continue
+        if captured < pivot:
+            before = True
+        else:
+            after = True
+    if not before:
+        cov.note("before_after", NOTE_NOTHING_BEFORE)
+    if not after:
+        cov.note("before_after", NOTE_NOTHING_AFTER)
 
 
 def _elapsed_ms(app: App, started: float, finished: float | None = None) -> float:
@@ -447,6 +498,7 @@ def search_past(
     mode: str = "shared",
     *,
     rank_mode: str = "gated",
+    pivot: DateLike = None,
 ) -> dict[str, Any]:
     """Search every lane the mode allows for ``query`` in a window; an envelope, never an exception.
 
@@ -475,6 +527,14 @@ def search_past(
     exclusion ledger's version and freshness, the remote requests used and
     left undone, ``evidence_thin`` and the lanes' notes. An unexpected
     failure gives an ``internal`` envelope that never shows its text.
+
+    Two coverage notes of this function are read by the evaluation checks.
+    A window that ends after this moment of ``app.wall_clock`` adds a
+    ``window_future`` note (``NOTE_WINDOW_FUTURE``). ``pivot`` (a DateLike,
+    None for none; unreadable gives ``bad_request``) names a moment a
+    before-and-after question turns on: for each side of it on which no
+    returned hit has a capture, a ``before_after`` note says so
+    (``NOTE_NOTHING_BEFORE``, ``NOTE_NOTHING_AFTER``).
     """
     echo = {
         "tool": "search_past",
@@ -495,8 +555,9 @@ def search_past(
             )
         window = Window.of(date_from, date_to, require=True)
         names = _check_lanes(lanes)
+        pivot_at = _check_pivot(pivot)
     except ValueError as exc:
-        return envelope.from_exception(exc, request=echo)
+        return envelope.from_exception(envelope.as_bad_request(exc), request=echo)
 
     request = {
         "tool": "search_past",
@@ -511,6 +572,7 @@ def search_past(
     try:
         cov = Coverage(clock=app.clock)
         _record_window(cov, window)
+        _note_window_future(app, cov, window)
         cov.exclusions(app.exclusions.version(), app.exclusions.freshness())
         app.store.asks.record(text, tool="search_past")
         with net.ensure_budget(app.cfg.per_answer_cap) as budget:
@@ -543,6 +605,8 @@ def search_past(
                 "archived_of_dead": archived,
             }
             cov.thin_evidence(sum(1 for hit in hits if hit.label in PERIOD_EVIDENCE))
+            if pivot_at is not None:
+                _note_before_after(cov, hits, pivot_at)
             cov.remote(budget.used, undone)
         return envelope.ok(data, coverage=cov, request=request)
     except Exception as exc:
@@ -572,7 +636,7 @@ def search(app: App, query: str, limit: int = 20, mode: str = "shared") -> dict[
         count = _check_limit(limit)
         _check_mode(mode)
     except ValueError as exc:
-        return envelope.from_exception(exc, request=echo)
+        return envelope.from_exception(envelope.as_bad_request(exc), request=echo)
 
     request = {"tool": "search", "query": text, "limit": count, "mode": mode}
     cov: Coverage | None = None

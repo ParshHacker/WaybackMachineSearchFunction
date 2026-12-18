@@ -20,9 +20,10 @@ top, in this order (a later layer wins):
    read from the YAML file only; ``PASTSEARCH_PLANS`` and
    ``PASTSEARCH_DAILY_LANE_REQUESTS`` are refused rather than silently ignored.
 
-The six derived paths (``data_root``, ``warc_root``, ``delicious_root``,
-``wishlist_path``, ``ledger_path``, ``keys_db_path``) follow ``archive_root``
-(and the last three follow ``data_root``) unless they are set themselves.
+The seven derived paths (``data_root``, ``warc_root``, ``delicious_root``,
+``wishlist_path``, ``ledger_path``, ``keys_db_path``, ``evidence_root``) follow
+``archive_root`` (and the last four follow ``data_root``) unless they are set
+themselves.
 ``dataclasses.replace`` copies the derived values as they are; pass them as
 ``None`` to derive them again.
 
@@ -70,6 +71,12 @@ __all__ = [
     "MAX_DAILY_WAYBACK_REQUESTS",
     "MAX_LANE_PER_SECOND",
     "MAX_PER_ANSWER_CAP",
+    "MAX_QUOTES_PER_RESULT",
+    "MAX_QUOTES_PER_VOICE",
+    "MAX_QUOTE_FRACTION",
+    "MAX_QUOTE_WORDS",
+    "MAX_RECHECK_DAYS",
+    "MAX_SIMHASH_DISTANCE",
     "MAX_TOOL_FETCH_PER_SECOND",
     "MAX_WORKER_FETCH_PER_SECOND",
     "MODES",
@@ -102,6 +109,19 @@ MAX_TOOL_FETCH_PER_SECOND = 2.0
 MAX_WORKER_FETCH_PER_SECOND = 1.0
 MAX_PER_ANSWER_CAP = 6
 MAX_DAILY_WAYBACK_REQUESTS = 50000
+
+# Quoting in shared mode (DESIGN invariant 6) is a ceiling too: a configuration
+# may quote less, never more, or a "quote" could be the whole page. A stored
+# quote is checked again at least once a year.
+MAX_QUOTE_WORDS = 25
+MAX_QUOTE_FRACTION = 0.10
+MAX_QUOTES_PER_RESULT = 1
+MAX_QUOTES_PER_VOICE = 3
+MAX_RECHECK_DAYS = 365
+
+# Near-duplicate texts differ in at most this many of the 64 simhash bits. The
+# band index of openexport/cluster.py finds every such pair only up to 3.
+MAX_SIMHASH_DISTANCE = 3
 
 # The other public archives (Arquivo.pt, HN search, the Common Crawl index)
 # get a polite pace too; no configuration may push a lane past this.
@@ -177,6 +197,7 @@ _DERIVED_PATHS = (
     "wishlist_path",
     "ledger_path",
     "keys_db_path",
+    "evidence_root",
 )
 # Fields that the environment may not set (nested values belong in YAML).
 _YAML_ONLY = frozenset({"plans", "daily_lane_requests"})
@@ -284,6 +305,27 @@ class Config:
     # it is added to the User-Agent.
     agent_model: str = ""
 
+    # Model profiles (pastsearch/ai): the folder of profile YAML files (None
+    # means the examples packaged with pastsearch) and the profile used when a
+    # caller names none (None: the only profile, when there is exactly one).
+    profiles_dir: Path | None = None
+    default_profile_id: str | None = None
+    # The claim verifier: a score from the supported threshold up counts as
+    # supported, from the partial threshold up as partly supported.
+    verify_supported_threshold: float = 0.5
+    verify_partial_threshold: float = 0.25
+
+    # Evidence rows written by the source ingests (data_root / "evidence").
+    evidence_root: Path = None  # type: ignore[assignment]
+    # The open export: an ai-agents signal file older than this many days is
+    # read again; a network re-check older than this many hours is repeated,
+    # with at most this many live requests per host; texts within this many
+    # simhash bits are near-duplicates (at most MAX_SIMHASH_DISTANCE).
+    ai_agents_max_age_days: int = 180
+    recheck_max_age_hours: int = 24
+    recheck_live_per_host: int = 3
+    simhash_max_distance: int = 3
+
     def __post_init__(self) -> None:
         self.archive_root = _as_path(self.archive_root)
         self.models_root = _as_path(self.models_root)
@@ -303,6 +345,10 @@ class Config:
         self.ledger_path = _as_path(self.ledger_path, self.data_root / "ledger.db")
         self.keys_db_path = _as_path(self.keys_db_path, self.data_root / "keys.db")
         self.sources_path = None if self.sources_path is None else _as_path(self.sources_path)
+        self.evidence_root = _as_path(self.evidence_root, self.data_root / "evidence")
+        self.profiles_dir = None if self.profiles_dir is None else _as_path(self.profiles_dir)
+        if isinstance(self.default_profile_id, str):
+            self.default_profile_id = self.default_profile_id.strip() or None
         self.external_warc_roots = _as_path_list(self.external_warc_roots, "external_warc_roots")
         if isinstance(self.mode, str):
             self.mode = self.mode.strip().lower()
@@ -472,10 +518,19 @@ class Config:
                 ", the Internet Archive's limit (brief §5)",
             ),
             ("asks_retention_days", 0, None, ""),
-            ("recheck_days", 1, None, ""),
-            ("quote_max_words", 1, None, ""),
-            ("quotes_per_result", 1, None, ""),
-            ("quotes_per_voice", 1, None, ""),
+            ("recheck_days", 1, MAX_RECHECK_DAYS, ""),
+            ("quote_max_words", 1, MAX_QUOTE_WORDS, _QUOTE_WHY),
+            ("quotes_per_result", 1, MAX_QUOTES_PER_RESULT, _QUOTE_WHY),
+            ("quotes_per_voice", 1, MAX_QUOTES_PER_VOICE, _QUOTE_WHY),
+            ("ai_agents_max_age_days", 1, None, ""),
+            ("recheck_max_age_hours", 1, None, ""),
+            ("recheck_live_per_host", 0, None, ""),
+            (
+                "simhash_max_distance",
+                0,
+                MAX_SIMHASH_DISTANCE,
+                ", the most the near-duplicate index can guarantee",
+            ),
         )
         for name, low, high, why in whole_numbers:
             value = getattr(self, name)
@@ -487,7 +542,7 @@ class Config:
                 problems.append(f"{name} must not exceed {high}{why}")
         fractions = (
             # (name, exclusive lower bound, inclusive upper bound)
-            ("quote_max_fraction", 0.0, 1.0),
+            ("quote_max_fraction", 0.0, MAX_QUOTE_FRACTION),
             ("arquivo_per_second", 0.0, MAX_LANE_PER_SECOND),
             ("hn_per_second", 0.0, MAX_LANE_PER_SECOND),
             ("commoncrawl_per_second", 0.0, MAX_LANE_PER_SECOND),
@@ -502,6 +557,25 @@ class Config:
             if not isinstance(getattr(self, name), bool):
                 problems.append(f"{name} must be true or false")
         problems.extend(_agent_model_problems(self.agent_model))
+        problems.extend(self._profile_problems())
+        return problems
+
+    def _profile_problems(self) -> list[str]:
+        """Problems with the model-profile and verifier settings."""
+        problems: list[str] = []
+        if self.default_profile_id is not None and not isinstance(self.default_profile_id, str):
+            problems.append("default_profile_id must be text")
+        thresholds: list[float] = []
+        for name in ("verify_partial_threshold", "verify_supported_threshold"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                problems.append(f"{name} must be a number, got {value!r}")
+            elif not 0.0 <= value <= 1.0:  # NaN fails this too
+                problems.append(f"{name} must be between 0 and 1")
+            else:
+                thresholds.append(float(value))
+        if len(thresholds) == 2 and thresholds[0] > thresholds[1]:
+            problems.append("verify_partial_threshold must not exceed verify_supported_threshold")
         return problems
 
 
@@ -521,6 +595,7 @@ def _agent_model_problems(value: object) -> list[str]:
     return []
 
 
+_QUOTE_WHY = ", the shared-mode quoting limit (DESIGN invariant 6)"
 _IPV4_LOOPBACK = ipaddress.IPv4Network("127.0.0.0/8")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 

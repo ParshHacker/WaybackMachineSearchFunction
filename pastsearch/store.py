@@ -100,6 +100,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from warcio.archiveiterator import ArchiveIterator
+from warcio.exceptions import ArchiveLoadFailed
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.warcwriter import WARCWriter
 
@@ -334,6 +335,7 @@ ARCHIVE_SOURCES = frozenset({"wayback", "commoncrawl", "arquivo", "bulk"})
 # warc_path of a record in an external file: "@<root id>/<path relative to the root>".
 _EXTERNAL_PREFIX = "@"
 _EXTERNAL_RE = re.compile(r"@([0-9]+)/(.+)", re.DOTALL)
+_MAX_ROWID = 2**63 - 1
 
 # Meta key of the committed length of one WARC day file.
 _WARC_END_KEY = "warc_end:"
@@ -622,7 +624,10 @@ def read_warc_record_at(path: str | os.PathLike[str], offset: int) -> dict[str, 
     with open(path, "rb") as handle:
         handle.seek(offset)
         iterator = ArchiveIterator(handle, arc2warc=True)
-        record = next(iter(iterator), None)
+        try:
+            record = next(iter(iterator), None)
+        except ArchiveLoadFailed:  # the offset points inside a record, or at junk
+            record = None
         if record is None:
             raise StoredRecordUnreadable(
                 f"no WARC record starts at offset {offset} of the stored file",
@@ -1275,6 +1280,7 @@ class Store:
                 # with zeros instead of lingering in free pages of the file.
                 self._conn.execute("PRAGMA secure_delete=ON")
                 self._migrate()
+                self._fts_secure_delete()
             self.asks.purge()
             self.answers.purge()
         except BaseException:
@@ -1408,6 +1414,39 @@ class Store:
         except OverflowError:
             after = ""
         return after or "", until or ""
+
+    def _fts_secure_delete(self) -> None:
+        """Ask the full-text index to remove a deleted row's words at once (SQLite 3.42 or later).
+
+        Without it FTS5 only marks a row deleted and keeps its words, with
+        their positions, in an older segment of the index until a later merge;
+        ``PRAGMA secure_delete`` does not reach them. The setting is kept in
+        the index itself, so it is written only when it is not on yet. An
+        older SQLite does not know the option: ``purge`` then relies on its
+        own rewrite of the index (``_fts_rewrite``). Never raises.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT v FROM pages_fts_config WHERE k = 'secure-delete'"
+            ).fetchone()
+            if row is None or not row[0]:
+                self._conn.execute(
+                    "INSERT INTO pages_fts(pages_fts, rank) VALUES('secure-delete', 1)"
+                )
+        except sqlite3.Error as exc:
+            log.debug("pastsearch: FTS5 secure-delete is not available here: %r", exc)
+
+    @staticmethod
+    def _fts_rewrite(conn: sqlite3.Connection) -> None:
+        """Merge the whole full-text index into one new segment, inside the caller's transaction.
+
+        The old segments, which still hold the words of deleted rows, are
+        deleted by the merge and zeroed by ``PRAGMA secure_delete``. This is
+        what removes a purged page's words on a SQLite without FTS5's own
+        secure delete, and it costs a rewrite of the index, so it runs only
+        after a purge that removed pages.
+        """
+        conn.execute("INSERT INTO pages_fts(pages_fts) VALUES('optimize')")
 
     def _truncate_wal(self) -> None:
         """Checkpoint the write-ahead log and cut it to 0 bytes; never raises.
@@ -2066,7 +2105,11 @@ class Store:
         """The record at ``warc_offset`` of ``warc_path`` (see ``read_warc_record_at``).
 
         A relative ``warc_path`` (as stored in ``pages``) is joined to
-        ``cfg.warc_root`` and may not leave it; an absolute path is read as is.
+        ``cfg.warc_root`` and may not leave it. An absolute path is read only
+        when it lies under ``cfg.warc_root`` or under a folder of
+        ``cfg.external_warc_roots`` (``..`` is resolved first); any other
+        absolute path raises ``StoredRecordUnreadable``, so a path that
+        reaches this method can never read a file outside the roots.
         The check is on the path as written, not on where links lead, so a
         source folder that is a symlink (or a junction) to another disk works.
 
@@ -2085,7 +2128,14 @@ class Store:
         if text.startswith(_EXTERNAL_PREFIX):
             path = self._external_file(text)
         elif Path(text).is_absolute():
-            path = Path(text)
+            path = _absolute(text, "WARC path")
+            if not (_is_within(path, _absolute(self.cfg.warc_root, "warc_root"))
+                    or self._configured_root(path)):  # fmt: skip
+                # The folder is not named: this text can reach a caller (envelope).
+                raise StoredRecordUnreadable(
+                    "that WARC path lies outside warc_root and every external WARC root",
+                    path=str(path),
+                )
         else:
             rel = _safe_rel(text, "WARC path")
             path = self.cfg.warc_root.joinpath(*rel.parts)
@@ -2120,8 +2170,11 @@ class Store:
         if found is None:
             raise ValueError(f"not an external WARC path (@<root id>/<path>): {warc_path!r}")
         rel = _safe_rel(found.group(2), "external WARC path")
+        root_id = int(found.group(1))
+        if root_id > _MAX_ROWID:  # larger than any row id SQLite can hold
+            raise StoredRecordUnreadable("no external WARC root is registered under that id")
         with self._lock:
-            folder = self._root_folder(self._conn, int(found.group(1)))
+            folder = self._root_folder(self._conn, root_id)
         if not folder.is_dir():
             raise ExternalRootMissing(
                 f"the folder of external WARC root @{found.group(1)} is gone: {folder} "
@@ -2281,6 +2334,8 @@ class Store:
 
         A page row is purged when its own URL and capture time match: its
         row, its full-text entry, its links and all its sightings go with it.
+        Its words leave the full-text index too: the index is rewritten after
+        a purge that removed a page, so no older part of it keeps them.
         A sighting (the same bytes at another URL or time) that matches on its
         own is purged alone, and the page it belongs to stays. ``capture_ts``
         is the stored ISO-8601 text, or None. After a purge no read method
@@ -2289,7 +2344,9 @@ class Store:
         purged rows.
 
         Rows that only name a URL go too, so nothing the store holds still
-        points at it: frontier queue rows (with any question on them) whose
+        points at it: link rows of pages that stay (an outlink or a blogroll
+        entry naming a matching address, asked as ``match(url, None)`` and
+        counted under ``links``), frontier queue rows (with any question on them) whose
         URL matches, asked as ``match(url, None)`` because a queued URL has no
         capture yet, and cached remote answers (``cache_get``) whose key or
         JSON holds an ``http(s)://`` address that matches, also asked with
@@ -2356,6 +2413,22 @@ class Store:
                 counts["captures"] += conn.execute(
                     f"DELETE FROM captures WHERE rowid IN ({marks})", chunk
                 ).rowcount
+            # Links of pages that stay but name a matching address: the snowball
+            # and links_for would hand the address on.
+            named = [
+                int(row["rowid"])
+                for row in conn.execute("SELECT rowid, url FROM links ORDER BY rowid").fetchall()
+                if match(row["url"], None)
+            ]
+            for start in range(0, len(named), _CHUNK):
+                chunk = named[start : start + _CHUNK]
+                marks = ",".join("?" * len(chunk))
+                counts["links"] += conn.execute(
+                    f"DELETE FROM links WHERE rowid IN ({marks})", chunk
+                ).rowcount
+            if counts["pages"]:
+                # No word of a purged page may stay in the full-text index.
+                self._fts_rewrite(conn)
             counts["warc_records_orphaned"] = orphaned
             queued = [
                 str(row["url"])

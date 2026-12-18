@@ -425,6 +425,9 @@ def _split_url(url: object) -> tuple[str, str, str]:
     if not isinstance(url, str):
         return "", "", ""
     text = re.sub(r"[\t\r\n]", "", url).strip()
+    # "http:/host" and "http:///host" are read as "http://host", as browsers read them
+    # (and as surt.py and unwrap_archive_url do).
+    text = _SCHEME_SLASHES_RE.sub(lambda m: m.group(1).lower() + "://", text, count=1)
     scheme = _SCHEME_RE.match(text)
     if scheme:
         text = text[scheme.end() :]
@@ -629,6 +632,7 @@ _REPLAY_PATH_RE = re.compile(
     r"^/(?:noFrame/replay|[^/?#]+)/[0-9]{4,14}[a-z_]*/+(?P<url>https?:/+.*)$", re.IGNORECASE
 )
 _SCHEME_SLASHES_RE = re.compile(r"^(https?):/+", re.IGNORECASE)
+_TAB_CR_LF_RE = re.compile(r"[\t\r\n]")
 
 
 def unwrap_archive_url(url: str) -> str:
@@ -639,18 +643,24 @@ def unwrap_archive_url(url: str) -> str:
     (a rewritten relative link resolved against the page) both give
     ``http://example.com/a?b=1``. Arquivo.pt, pywb and OpenWayback replay paths
     are understood too, and a replay of a replay is unwrapped all the way.
+
+    A tab, CR or LF inside the address is ignored when the link is read, as
+    browsers ignore it: a replay link that holds one is unwrapped to an
+    address without it, and any other URL comes back exactly as given. This
+    function does not raise.
     """
     if not isinstance(url, str):
         return url
     current = url
     for _ in range(4):
+        cleaned = _TAB_CR_LF_RE.sub("", current)
         try:
-            parts = urlsplit(current)
+            parts = urlsplit(cleaned)
         except ValueError:
             return current
         if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
             return current
-        rest = current.split(parts.netloc, 1)[1]
+        rest = cleaned.partition(parts.netloc)[2]
         match = _REPLAY_PATH_RE.match(rest)
         if match is None:
             return current

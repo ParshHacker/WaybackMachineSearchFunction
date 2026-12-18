@@ -15,8 +15,7 @@ from typing import Any
 
 import pytest
 
-from pastsearch import dating
-from pastsearch.ai import packer
+from pastsearch import dating, textsig
 from pastsearch.ai.packer import (
     DROP_REASONS,
     NEAR_DUPLICATE_DISTANCE,
@@ -134,27 +133,6 @@ def block_ids_in_order(section: str) -> list[str]:
 
 def rec(url: str, text: str | None = None, **fields: Any) -> dict[str, Any]:
     return {"url": url, "text": text, **fields}
-
-
-# ------------------------------------------------------------------ simhash (4.3)
-
-
-def test_the_simhash_vectors_of_section_4_3() -> None:
-    assert packer._simhash64(A) == 0x4A845F79D7B22CE1
-    assert packer._simhash64(A.upper()) == 0x4A845F79D7B22CE1
-    assert packer._simhash64("Hello") == 0xA7B6EDA801E5347D
-    assert packer._simhash64("one two three four") == 0x197B7AA56DB71AD2
-    assert packer._simhash64("") is None
-    assert packer._simhash64("  ...  ") is None
-    assert packer._simhash64(A_RAINY) == 0x4894D970DF922CE1
-    assert packer._simhash64(A_TREE) == 0x4A8C4F79DFB22CE1
-    assert packer._simhash64(A_DOOR) == 0x42845D7BF7B22CE1
-    base = packer._simhash64(A)
-    assert base is not None
-    assert packer._hamming(base, 0x4894D970DF922CE1) == 9
-    assert packer._hamming(base, 0x4A8C4F79DFB22CE1) == 3
-    assert packer._hamming(base, 0x42845D7BF7B22CE1) == 4
-    assert NEAR_DUPLICATE_DISTANCE == 3
 
 
 # ------------------------------------------------------------------ sentences
@@ -394,9 +372,9 @@ def test_digest_duplicates_and_near_duplicates_collapse() -> None:
         rec("https://example.com/7", None, digest=None),
         rec("https://example.com/8", None, digest="sha1:digesta"),
     ]
-    rainy, door = packer._simhash64(A_RAINY), packer._simhash64(A_DOOR)
+    rainy, door = textsig.simhash64(A_RAINY), textsig.simhash64(A_DOOR)
     assert rainy is not None and door is not None
-    assert packer._hamming(rainy, door) > NEAR_DUPLICATE_DISTANCE
+    assert textsig.hamming(rainy, door) > NEAR_DUPLICATE_DISTANCE
     packed = run(records)
     assert packed.dropped == [
         {"index": 1, "url": "https://example.com/1", "reason": "near_duplicate"},

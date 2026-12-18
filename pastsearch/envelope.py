@@ -15,24 +15,27 @@ with the same keys in the same order::
     }
 
 ``ok`` and ``error`` build an envelope, ``from_exception`` turns an exception
-into an error envelope, and ``http_status`` gives the HTTP status that goes
-with one. Error kinds come from one fixed list, ``ERROR_KINDS``, so a caller (a
+into an error envelope (and never raises for one), ``BadRequest`` is the
+exception a route raises when it refuses the caller's input, and
+``http_status`` gives the HTTP status that goes with an envelope. Error kinds come from one fixed list, ``ERROR_KINDS``, so a caller (a
 person, a program or an AI) can branch on ``error.kind`` and wait
 ``error.retry_after_s`` seconds without reading the message.
 
 This module must never:
 
 * put the text of an unexpected exception into an envelope: it can hold paths,
-  URLs, query text or secrets. Only a ``ValueError`` (the caller's own input
-  was refused) and an exception class that declares an ``error_kind`` show
-  their text;
+  URLs, query text or secrets. Only an exception class that declares an
+  ``error_kind`` shows its text. A plain ``ValueError`` does not: the standard
+  library and other packages raise it too, with stored data and paths in its
+  text (``int()``, ``datetime.fromisoformat``, ``Path.relative_to``). The code
+  that checks a caller's arguments raises ``BadRequest``, or turns the
+  ``ValueError`` of its own checks into one with ``as_bad_request``;
 * use an error kind outside ``ERROR_KINDS``;
 * return anything ``json.dumps`` cannot write (no sets, dates, bytes, NaN).
 """
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
@@ -46,6 +49,9 @@ __all__ = [
     "ERROR_KINDS",
     "HTTP_STATUS",
     "MAX_MESSAGE_CHARS",
+    "UNREADABLE_CONTEXT",
+    "BadRequest",
+    "as_bad_request",
     "error",
     "error_kind_of",
     "from_exception",
@@ -95,6 +101,8 @@ MAX_MESSAGE_CHARS = 500
 _MAX_DEPTH = 100  # deeper than any real response; a cycle stops here
 
 _INTERNAL_MESSAGE = "Internal error."
+# The warning of an error envelope whose request or coverage could not be written as JSON.
+UNREADABLE_CONTEXT = "The request or the coverage of this answer could not be shown."
 _FIXED_MESSAGES = {
     "offline": "pastsearch is offline: the network looks down, so nothing was sent. Try again later.",
     "archive_busy": (
@@ -279,6 +287,36 @@ def error(
 # ---------------------------------------------------------------- exceptions
 
 
+class BadRequest(ValueError):
+    """The caller's input was refused; the message says why and is fit to show.
+
+    Raise it where a route or a command checks what the caller sent. It is a
+    ``ValueError``, so code that catches that still does. The message must
+    describe the input only: never a path, stored data or a secret.
+    """
+
+    error_kind = "bad_request"
+
+
+def as_bad_request(exc: BaseException) -> BaseException:
+    """``exc`` as a ``BadRequest`` when it is a plain refusal of an argument; else ``exc`` itself.
+
+    For the boundary where a route has called pastsearch's own argument
+    checks, which raise ``ValueError``: an exception whose class is exactly
+    ``ValueError`` becomes ``BadRequest`` with the same text. A subclass
+    (``UnicodeError``, ``json.JSONDecodeError``, ``binascii.Error``, a class
+    with its own ``error_kind``) and everything else is returned unchanged.
+    Call it only around code that validates arguments: it cannot tell a
+    refusal from a ``ValueError`` raised by mistake deeper down.
+    """
+    if type(exc) is ValueError:
+        try:
+            return BadRequest(str(exc))
+        except Exception:  # a __str__ that fails: no text to show
+            return exc
+    return exc
+
+
 def _declared_kind(exc: BaseException) -> str | None:
     """The ``error_kind`` an exception *class* declares, when it is a shared kind."""
     declared = getattr(type(exc), "error_kind", None)
@@ -294,11 +332,13 @@ def error_kind_of(exc: BaseException) -> str:
     (how another module's exception declares its kind); ``Offline`` gives
     ``offline``; ``RateLimited`` ``upstream_rate_limited``; ``CapExceeded``
     ``cap_exceeded``; ``ArchiveBusy`` ``archive_busy``; a ``NetError`` that
-    timed out ``timeout``; ``UnicodeError`` and ``json.JSONDecodeError``
-    ``internal`` (they are ValueErrors, but come from reading data, not from
-    the caller's arguments; a route that parses the caller's body raises its
-    own ``ValueError``); any other ``ValueError`` ``bad_request``; anything else
-    ``internal``. Raises ``ValueError`` when ``exc`` is not an exception.
+    timed out ``timeout``; anything else ``internal``. A plain ``ValueError``
+    is ``internal`` too, and so is every subclass that declares no kind
+    (``UnicodeError``, ``json.JSONDecodeError``, ``binascii.Error``): such
+    errors come from the standard library and other packages as well, so
+    neither their text nor a 400 status can be trusted. ``BadRequest`` is the
+    class that declares ``bad_request``. Raises ``ValueError`` when ``exc`` is
+    not an exception.
     """
     if not isinstance(exc, BaseException):
         raise ValueError(f"expected an exception, got {type(exc).__name__}")
@@ -315,10 +355,6 @@ def error_kind_of(exc: BaseException) -> str:
         return "archive_busy"
     if isinstance(exc, NetError) and exc.timed_out:
         return "timeout"
-    if isinstance(exc, UnicodeError | json.JSONDecodeError):
-        return "internal"
-    if isinstance(exc, ValueError):
-        return "bad_request"
     return "internal"
 
 
@@ -326,23 +362,27 @@ def _describe(exc: BaseException, kind: str) -> tuple[str, int | None]:
     """(message, retry_after_s) for an exception of a known ``kind``; never the text of others."""
     if _declared_kind(exc) is not None:
         # The class opted in, which promises its messages are fit to show.
-        text = _one_line(str(exc))
-        return text or kind.replace("_", " "), _lenient_retry(getattr(exc, "retry_after_s", None))
+        fixed = _FIXED_MESSAGES.get(kind, kind.replace("_", " "))
+        try:
+            text = _one_line(str(exc))
+            retry = _lenient_retry(getattr(exc, "retry_after_s", None))
+        except Exception:  # a __str__ or a property that fails must not fail the error path
+            return fixed, None
+        return text or fixed, retry
     if isinstance(exc, RateLimited):
         retry = _lenient_retry(exc.retry_after)
         who = exc.host or "An upstream archive"
         wait = f"Try again in about {retry} s." if retry is not None else "Try again later."
         return f"{who} asked pastsearch to slow down. {wait}", retry
     if isinstance(exc, CapExceeded):
-        if exc.cap > 0:
-            return f"This answer used all {exc.cap} archive requests it may make.", None
+        cap = getattr(exc, "cap", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return f"This answer used all {cap} archive requests it may make.", None
         return "This answer may make no archive requests.", None
     if isinstance(exc, NetError) and not exc.timed_out:
         if exc.too_large:
             return "An upstream answer was larger than the size limit.", None
         return "A request to an upstream source failed.", None
-    if kind == "bad_request":
-        return _one_line(str(exc)) or _FIXED_MESSAGES["bad_request"], None
     return _FIXED_MESSAGES.get(kind, _INTERNAL_MESSAGE), None
 
 
@@ -357,16 +397,35 @@ def from_exception(
     ``retry_after_s`` and the host that asked; ``CapExceeded`` gives
     ``cap_exceeded`` with the cap; ``ArchiveBusy`` gives ``archive_busy``; a
     ``NetError`` that timed out gives ``timeout``, any other ``NetError``
-    ``internal``. A ``ValueError`` gives ``bad_request`` with its own text,
-    because it describes the caller's input. A class that declares
-    ``error_kind`` gives that kind, its own text and its ``retry_after_s``
-    attribute if it has one. Anything else gives ``internal`` with a message
-    that never includes the exception's text. Raises ``ValueError`` when
-    ``exc`` is not an exception.
+    ``internal``. A class that declares ``error_kind`` (``BadRequest`` for
+    the caller's input) gives that kind, its own text and its
+    ``retry_after_s`` attribute if it has one. Anything else, a plain
+    ``ValueError`` included, gives ``internal`` with a message that never
+    includes the exception's text.
+
+    This is the error path, so it does not fail for an exception: a
+    ``request`` or ``coverage`` that cannot be written as plain JSON is left
+    out (None) and the envelope carries the warning ``UNREADABLE_CONTEXT``; a
+    ``CapExceeded`` whose cap is not a whole number above 0 gives the "no
+    archive requests" message; a declared class whose text cannot be read
+    gives the fixed text of its kind. Raises ``ValueError`` only when ``exc``
+    is not an exception.
     """
     kind = error_kind_of(exc)
-    message, retry = _describe(exc, kind)
-    return error(kind, message, retry, coverage=coverage, request=request)
+    try:
+        message, retry = _describe(exc, kind)
+    except Exception:  # an attribute of the exception that fails to read
+        message, retry = _FIXED_MESSAGES.get(kind, _INTERNAL_MESSAGE), None
+    warnings: list[str] = []
+    try:
+        shown_coverage = _coverage_dict(coverage)
+        shown_request = _request_dict(request)
+    except Exception:  # not plain JSON: the error is still reported, without them
+        shown_coverage = shown_request = None
+        warnings.append(UNREADABLE_CONTEXT)
+    result = error(kind, message, retry, coverage=shown_coverage, request=shown_request)
+    result["warnings"] = warnings
+    return result
 
 
 # --------------------------------------------------------------- HTTP status
