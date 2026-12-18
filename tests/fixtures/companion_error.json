@@ -1,0 +1,17 @@
+{
+ "ok": false,
+ "data": null,
+ "error": {
+  "kind": "rate_limited",
+  "message": "too many requests from this caller; wait and try again",
+  "retry_after_s": 30
+ },
+ "coverage": null,
+ "warnings": [],
+ "request": {
+  "tool": "search_past",
+  "mode": "shared"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

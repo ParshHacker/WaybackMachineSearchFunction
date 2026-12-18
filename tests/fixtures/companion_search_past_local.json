@@ -1,0 +1,397 @@
+{
+ "ok": true,
+ "data": {
+  "answer_id": "abarrelsxbarrelsxbarrelsxab",
+  "query": "rain barrels",
+  "window": {
+   "from": "1999-01-01",
+   "to": "2005-12-31"
+  },
+  "hits": [
+   {
+    "url": "https://www.example.com/garden/rain-barrel.html",
+    "host": "example.com",
+    "title": "My Rain Barrel Page",
+    "snippet": "We set a fifty gallon barrel under the downspout last autumn and it filled in one storm.",
+    "source": "local",
+    "capture_ts": "1999-05-02T10:20:00Z",
+    "dateline": "1998-11-03",
+    "date_basis": "dateline",
+    "replay_url": "https://web.archive.org/web/19990502102000/https://www.example.com/garden/rain-barrel.html",
+    "digest": null,
+    "n_users": null,
+    "relevance": 1.0,
+    "lanes": [
+     "local",
+     "arquivo"
+    ],
+    "lane": "local",
+    "score": 2.5,
+    "evidence_date": null,
+    "evidence_basis": null,
+    "evidence_count": 0,
+    "label": "E",
+    "voice": "example.com",
+    "hit_id": "hsipdpa6infzffzuh",
+    "extra": {
+     "page_id": 1,
+     "lanes": [
+      "arquivo",
+      "local"
+     ]
+    }
+   },
+   {
+    "url": "https://news.example.org/2003/water/barrels.html",
+    "host": "news.example.org",
+    "title": "Council offers rain barrels at cost",
+    "snippet": "Residents may collect a barrel from the depot on Saturday mornings through June.",
+    "source": "local",
+    "capture_ts": "2003-04-18T08:00:00Z",
+    "dateline": "2003-04-17",
+    "date_basis": "dateline",
+    "replay_url": "https://web.archive.org/web/20030418080000/https://news.example.org/2003/water/barrels.html",
+    "digest": null,
+    "n_users": null,
+    "relevance": 1.0,
+    "lanes": [
+     "local"
+    ],
+    "lane": "local",
+    "score": 2.1,
+    "evidence_date": null,
+    "evidence_basis": null,
+    "evidence_count": 0,
+    "label": "P1",
+    "voice": "news.example.org",
+    "hit_id": "hk7pztytbwngavnac",
+    "extra": {
+     "page_id": 2
+    }
+   },
+   {
+    "url": "https://forum.example.net/thread/4411",
+    "host": "forum.example.net",
+    "title": "Overflow hose keeps freezing",
+    "snippet": "Mine split in January. Drain it before the first frost and leave the tap open.",
+    "source": "arquivo",
+    "capture_ts": "2004-02-09T21:15:00Z",
+    "dateline": null,
+    "date_basis": "capture",
+    "replay_url": "https://web.archive.org/web/20040209211500/https://forum.example.net/thread/4411",
+    "digest": null,
+    "n_users": null,
+    "relevance": 1.0,
+    "lanes": [
+     "arquivo"
+    ],
+    "lane": "arquivo",
+    "score": 1.4,
+    "evidence_date": null,
+    "evidence_basis": null,
+    "evidence_count": 0,
+    "label": "P2",
+    "voice": "forum.example.net",
+    "hit_id": "hcc455dyjgslfrcts",
+    "extra": {}
+   },
+   {
+    "url": "https://www.example.com/garden/rain-barrel-2009.html",
+    "host": "example.com",
+    "title": "My Rain Barrel Page, updated",
+    "snippet": "Ten years on the barrel still works, though the lid has cracked.",
+    "source": "local",
+    "capture_ts": "2009-06-30T12:00:00Z",
+    "dateline": "2002-05-01",
+    "date_basis": "dateline",
+    "replay_url": "https://web.archive.org/web/20090630120000/https://www.example.com/garden/rain-barrel-2009.html",
+    "digest": null,
+    "n_users": null,
+    "relevance": 1.0,
+    "lanes": [
+     "local"
+    ],
+    "lane": "local",
+    "score": 0.9,
+    "evidence_date": null,
+    "evidence_basis": null,
+    "evidence_count": 0,
+    "label": "P3",
+    "voice": "example.com",
+    "hit_id": "hhqqif4qmekev5kf4",
+    "extra": {
+     "page_id": 3
+    }
+   },
+   {
+    "url": "https://bookmarks.example.net/garden/barrel-kits",
+    "host": "bookmarks.example.net",
+    "title": "Barrel kits compared",
+    "snippet": "A table of six kits with prices and the size of each inlet.",
+    "source": "delicious",
+    "capture_ts": null,
+    "dateline": null,
+    "date_basis": "bookmark",
+    "replay_url": null,
+    "digest": null,
+    "n_users": 3,
+    "relevance": 1.0,
+    "lanes": [
+     "delicious"
+    ],
+    "lane": "delicious",
+    "score": 0.7,
+    "evidence_date": "2004-05-17",
+    "evidence_basis": "bookmark",
+    "evidence_count": 3,
+    "label": "U",
+    "voice": "bookmarks.example.net",
+    "hit_id": "hlufuzestdkt5gobs",
+    "extra": {
+     "tags": [
+      "garden",
+      "water"
+     ]
+    }
+   }
+  ],
+  "voices": [
+   {
+    "voice": "example.com",
+    "kind": "personal",
+    "hits": 2,
+    "labels": {
+     "E": 1,
+     "P3": 1
+    }
+   },
+   {
+    "voice": "bookmarks.example.net",
+    "kind": "unknown",
+    "hits": 1,
+    "labels": {
+     "U": 1
+    }
+   },
+   {
+    "voice": "forum.example.net",
+    "kind": "unknown",
+    "hits": 1,
+    "labels": {
+     "P2": 1
+    }
+   },
+   {
+    "voice": "news.example.org",
+    "kind": "media",
+    "hits": 1,
+    "labels": {
+     "P1": 1
+    }
+   }
+  ],
+  "timeline": [
+   {
+    "start": "1999",
+    "total": 1,
+    "counts": {
+     "P1": 0,
+     "P2": 0,
+     "E": 1,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2000",
+    "total": 0,
+    "counts": {
+     "P1": 0,
+     "P2": 0,
+     "E": 0,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2001",
+    "total": 0,
+    "counts": {
+     "P1": 0,
+     "P2": 0,
+     "E": 0,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2002",
+    "total": 1,
+    "counts": {
+     "P1": 0,
+     "P2": 0,
+     "E": 0,
+     "P3": 1,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2003",
+    "total": 1,
+    "counts": {
+     "P1": 1,
+     "P2": 0,
+     "E": 0,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2004",
+    "total": 1,
+    "counts": {
+     "P1": 0,
+     "P2": 1,
+     "E": 0,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   },
+   {
+    "start": "2005",
+    "total": 0,
+    "counts": {
+     "P1": 0,
+     "P2": 0,
+     "E": 0,
+     "P3": 0,
+     "B": 0,
+     "L": 0,
+     "U": 0
+    }
+   }
+  ],
+  "dead_pages": [
+   {
+    "url": "https://news.example.org/2003/water/barrels.html",
+    "status": 404,
+    "reason": "not found"
+   }
+  ],
+  "archived_of_dead": [
+   {
+    "url": "https://news.example.org/2003/water/barrels.html",
+    "capture_ts": "2003-04-18T08:00:00Z",
+    "replay_url": "https://web.archive.org/web/20030418080000/https://news.example.org/2003/water/barrels.html"
+   }
+  ]
+ },
+ "error": null,
+ "coverage": {
+  "lanes": {
+   "arquivo": {
+    "status": "searched",
+    "reason": "",
+    "hits": 1,
+    "ms": 840,
+    "window": {
+     "from": "1999-01-01",
+     "to": "2005-12-31"
+    },
+    "retry_after_s": null
+   },
+   "delicious": {
+    "status": "searched",
+    "reason": "",
+    "hits": 1,
+    "ms": 30,
+    "window": null,
+    "retry_after_s": null
+   },
+   "hn": {
+    "status": "not_ingested",
+    "reason": "no data ingested yet",
+    "hits": null,
+    "ms": null,
+    "window": null,
+    "retry_after_s": null
+   },
+   "live_check": {
+    "status": "searched",
+    "reason": "",
+    "hits": 2,
+    "ms": null,
+    "window": null,
+    "retry_after_s": null
+   },
+   "local": {
+    "status": "searched",
+    "reason": "",
+    "hits": 3,
+    "ms": 12,
+    "window": null,
+    "retry_after_s": null
+   },
+   "wayback": {
+    "status": "searched",
+    "reason": "",
+    "hits": 1,
+    "ms": null,
+    "window": null,
+    "retry_after_s": null
+   }
+  },
+  "hits": 8,
+  "window": {
+   "from": "1999",
+   "to": "2005"
+  },
+  "remote": {
+   "used": 1,
+   "left_undone": 0,
+   "undone": []
+  },
+  "exclusions": {
+   "version": "2026-12-01.3",
+   "freshness": {
+    "entries": 12,
+    "fetched_at": "2026-12-01T00:00:00Z"
+   }
+  },
+  "evidence_thin": false,
+  "notes": [
+   {
+    "kind": "terms",
+    "text": "Arquivo.pt: terms of use not yet read by a person"
+   }
+  ],
+  "calls": []
+ },
+ "warnings": [],
+ "request": {
+  "tool": "search_past",
+  "query": "rain barrels",
+  "window": {
+   "from": "1999-01-01",
+   "to": "2005-12-31"
+  },
+  "limit": 30,
+  "lanes": null,
+  "mode": "local",
+  "rank_mode": "gated"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

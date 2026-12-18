@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="color-scheme" content="light dark">
+<title>pastsearch: the web's past, by topic</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<button type="button" id="skip-link" class="skip-link">Skip to the results</button>
+
+<div id="boot-note" class="boot-note">
+  <p><strong>Starting the companion.</strong> If this message stays, the page could not start.</p>
+  <p>The page needs JavaScript, and it must be opened from a running pastsearch server
+  (<code>pastsearch serve</code>, or <code>pastsearch demo</code> to try it with invented data),
+  not from a file on disk.</p>
+</div>
+
+<div id="app" class="app" hidden>
+  <header class="masthead">
+    <h1 class="wordmark"><span class="wordmark-name">pastsearch</span> <span class="wordmark-sub">the web's past, by topic</span></h1>
+    <p id="mode-line" class="mode-line"></p>
+  </header>
+
+  <p id="notice" class="notice" hidden></p>
+
+  <nav class="path" aria-labelledby="path-title">
+    <h2 id="path-title" class="label">Path so far</h2>
+    <ol id="path-list" class="path-list"></ol>
+    <button type="button" id="copy-path" class="quiet-button" disabled>Copy opened pages as citations</button>
+  </nav>
+
+  <main id="main" class="main" tabindex="-1">
+    <section class="ask-col" aria-labelledby="ask-title">
+      <h2 id="ask-title" class="label">Ask about a topic and a period</h2>
+      <form id="ask-form" class="ask" autocomplete="off" novalidate>
+        <label for="ask-query" class="field-label">Topic</label>
+        <input id="ask-query" name="query" type="text" maxlength="500" placeholder="rain barrels" enterkeyhint="search" aria-describedby="ask-hint">
+        <div class="ask-period">
+          <div class="ask-field">
+            <label for="ask-from" class="field-label">From</label>
+            <input id="ask-from" name="date_from" type="text" maxlength="20" placeholder="1999" inputmode="numeric" aria-describedby="ask-hint">
+          </div>
+          <div class="ask-field">
+            <label for="ask-to" class="field-label">To</label>
+            <input id="ask-to" name="date_to" type="text" maxlength="20" placeholder="2005" inputmode="numeric" aria-describedby="ask-hint">
+          </div>
+        </div>
+        <p id="ask-hint" class="ask-hint">A year (2004), a month (2004-06) or a day (2004-06-15). Give From, To or both.</p>
+        <button type="submit" id="ask-button" class="ask-button">Ask</button>
+      </form>
+      <p id="kept-questions" class="kept"></p>
+      <div id="examples" class="examples"></div>
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="map" class="map" aria-labelledby="map-title">
+      <h2 id="map-title" class="map-title">Nothing asked yet</h2>
+      <p id="summary" class="summary"></p>
+      <div id="coverage" class="coverage"></div>
+      <div id="timeline" class="timeline-wrap" hidden></div>
+      <div id="voices" class="voices" hidden></div>
+      <div id="controls" class="controls" hidden>
+        <div class="segmented" role="group" aria-label="Group the results">
+          <button type="button" id="group-label" aria-pressed="true">By period label</button>
+          <button type="button" id="group-voice" aria-pressed="false">By voice</button>
+        </div>
+        <div class="check">
+          <input type="checkbox" id="dateline-only">
+          <label for="dateline-only">Only pages with their own dateline</label>
+        </div>
+      </div>
+      <div id="results" class="results" tabindex="-1"></div>
+      <div id="dead-pages" class="dead-pages" hidden></div>
+    </section>
+
+    <section id="reader" class="reader" aria-labelledby="reader-title" hidden></section>
+  </main>
+
+  <footer class="foot">
+    <p class="keys">Keys: <kbd>/</kbd> ask a question, <kbd>Esc</kbd> close the reading pane, arrow keys move along the timeline.</p>
+    <div class="check keys-toggle">
+      <input type="checkbox" id="slash-key" checked>
+      <label for="slash-key">Use the <kbd>/</kbd> key</label>
+    </div>
+    <p class="privacy">This page loads nothing from other sites and keeps nothing in your browser. The Wayback Machine is opened only when you follow one of its links, in a new tab, with no referrer.</p>
+  </footer>
+</div>
+
+<div id="fatal" class="fatal" role="alert" hidden></div>
+</body>
+</html>

@@ -1,0 +1,33 @@
+# pastsearch settings for the container; every key is optional (see pastsearch/config.py).
+mode: shared
+require_token: false
+contact: contact-not-set@example.invalid
+daily_wayback_requests: 1000
+per_answer_cap: 6
+# Questions asked of search_past are kept this many days for the operator's review; 0 stores none.
+# A shared server should keep 0 unless its users are told otherwise.
+asks_retention_days: 0
+worker_enabled: false
+enable_arquivo: true
+enable_hn: false
+enable_commoncrawl: true
+enable_delicious: false
+# Requests a day to each other service, shared by every caller of this server (YAML only).
+daily_lane_requests: {arquivo: 500, hn: 0, commoncrawl: 500, ia_items: 100}
+plans:
+  anonymous: {per_minute: 30, per_day: 2000}
+  free: {per_minute: 60, per_day: 10000}
+  research: {per_minute: 120, per_day: 50000}
+  commercial: {per_minute: 300, per_day: 200000}
+  operator: {per_minute: 0, per_day: 0}
+# Serving settings added by the Track C merge (uncomment after it):
+# api_max_body_bytes: 262144
+# api_deadline_seconds: 90
+# api_queue_max: 32
+# api_caller_concurrency: 4
+# api_caller_upstream_per_day: 100
+# api_connection_max: 200
+# cors_origins: []
+# openai_extractive_modes: [shared, local]
+# openai_librarian_modes: [local]
+# trusted_proxies: [127.0.0.1]

@@ -1,0 +1,57 @@
+{
+ "ok": true,
+ "data": {
+  "url": "https://www.example.com/garden/rain-barrel.html",
+  "window": {
+   "from": null,
+   "to": null
+  },
+  "versions": [
+   {
+    "digest": "QW5ZKT3JTR7E6CJSV5K5MPUBYQ3WHLAA",
+    "first_ts": "19990502102000",
+    "last_ts": "20010311090000",
+    "captures": 4,
+    "statuscode": "200",
+    "length": 2210,
+    "replay_url": "https://web.archive.org/web/19990502102000/https://www.example.com/garden/rain-barrel.html"
+   },
+   {
+    "digest": "M2Q7RX4YBTL3VXKHC6JZ2ONDWPEAFG5S",
+    "first_ts": "20030411070000",
+    "last_ts": "20030411070000",
+    "captures": 1,
+    "statuscode": "200",
+    "length": 2650,
+    "replay_url": "https://web.archive.org/web/20030411070000/https://www.example.com/garden/rain-barrel.html"
+   }
+  ]
+ },
+ "error": null,
+ "coverage": {
+  "lanes": {
+   "wayback": {
+    "status": "searched",
+    "reason": "",
+    "hits": 2,
+    "ms": 410,
+    "window": null,
+    "retry_after_s": null
+   }
+  },
+  "hits": 2,
+  "window": null,
+  "remote": null,
+  "exclusions": null,
+  "evidence_thin": false,
+  "notes": [],
+  "calls": []
+ },
+ "warnings": [],
+ "request": {
+  "tool": "history",
+  "mode": "shared"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

@@ -1,0 +1,62 @@
+{
+ "ok": true,
+ "data": {
+  "page": {
+   "url": "https://www.example.com/garden/rain-barrel.html",
+   "host": "example.com",
+   "title": "My Rain Barrel Page",
+   "snippet": "We set a fifty gallon barrel under the downspout last autumn and it filled in one storm.",
+   "source": "local",
+   "capture_ts": "1999-05-02T10:20:00Z",
+   "dateline": "1998-11-03",
+   "date_basis": "dateline",
+   "replay_url": "https://web.archive.org/web/19990502102000/https://www.example.com/garden/rain-barrel.html",
+   "digest": "QW5ZKT3JTR7E6CJSV5K5MPUBYQ3WHLAA",
+   "n_users": null,
+   "relevance": 1.0,
+   "lanes": [
+    "local",
+    "arquivo"
+   ]
+  },
+  "text": "My Rain Barrel Page\n\nWe set a fifty gallon barrel under the downspout last autumn and it filled in one storm.\n\nThe lid is a dustbin lid cut to fit. A length of hose runs from the tap to the beds.\n\nWrite to the address on the front page if you want the plans.",
+  "fetched_via": "local",
+  "truncated": false,
+  "label": "P2",
+  "notes": [],
+  "page_id": 1
+ },
+ "error": null,
+ "coverage": {
+  "lanes": {
+   "local": {
+    "status": "searched",
+    "reason": "",
+    "hits": 1,
+    "ms": 3,
+    "window": null,
+    "retry_after_s": null
+   }
+  },
+  "hits": 1,
+  "window": {
+   "from": "1999-05-02T10:20:00Z",
+   "to": "1999-05-02T10:20:00Z"
+  },
+  "remote": null,
+  "exclusions": null,
+  "evidence_thin": false,
+  "notes": [],
+  "calls": []
+ },
+ "warnings": [],
+ "request": {
+  "tool": "fetch",
+  "url": "https://www.example.com/garden/rain-barrel.html",
+  "when": "19990502102000",
+  "max_chars": 20000,
+  "mode": "local"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

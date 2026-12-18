@@ -1,0 +1,136 @@
+{
+ "ok": true,
+ "data": {
+  "mode": "shared",
+  "capabilities": {
+   "full_text": false,
+   "host_as_of": false,
+   "stored_playback": false,
+   "queue_from_questions": false,
+   "private_lanes": false,
+   "remote_models": false,
+   "verify_required": true
+  },
+  "lanes": [
+   {
+    "name": "local",
+    "status": "ready",
+    "reason": "",
+    "remote": false
+   },
+   {
+    "name": "delicious",
+    "status": "not_enabled",
+    "reason": "not served in shared mode (licence)",
+    "remote": false
+   },
+   {
+    "name": "arquivo",
+    "status": "ready",
+    "reason": "",
+    "remote": true
+   },
+   {
+    "name": "hn",
+    "status": "not_ingested",
+    "reason": "no data ingested yet",
+    "remote": false
+   }
+  ],
+  "fetch_steps": [
+   {
+    "name": "live",
+    "status": "not_enabled",
+    "reason": "local mode only"
+   },
+   {
+    "name": "wayback",
+    "status": "ready",
+    "reason": ""
+   },
+   {
+    "name": "commoncrawl",
+    "status": "not_enabled",
+    "reason": "turned off in the configuration"
+   },
+   {
+    "name": "local",
+    "status": "ready",
+    "reason": ""
+   }
+  ],
+  "sources": [
+   {
+    "id": "local",
+    "name": "Pages stored by this install",
+    "licence": "as captured",
+    "licence_url": null,
+    "redistributable": false,
+    "commercial_ok": false,
+    "serve_shared": true,
+    "terms_checked_on": null
+   }
+  ],
+  "budgets": {
+   "per_answer_cap": 6,
+   "wayback_requests_left_today": 1000,
+   "cdx_rows_left_today": 50000,
+   "fetches_left_today": 500,
+   "lane_requests_left_today": {
+    "arquivo": 200
+   },
+   "holds": {},
+   "offline": false
+  },
+  "exclusions": {
+   "version": "2026-12-01.3",
+   "freshness": {
+    "entries": 12,
+    "fetched_at": "2026-12-01T00:00:00Z"
+   }
+  },
+  "questions_kept_days": 0,
+  "tools": [
+   "search_past",
+   "search",
+   "fetch",
+   "history",
+   "timeline",
+   "trails",
+   "answer_past",
+   "verify_answer",
+   "coverage"
+  ],
+  "notice": "Demonstration: every page here is invented.",
+  "examples": [
+   {
+    "query": "rain barrels",
+    "date_from": "1999",
+    "date_to": "2005"
+   },
+   {
+    "query": "pinhole cameras",
+    "date_from": "2009",
+    "date_to": null
+   }
+  ]
+ },
+ "error": null,
+ "coverage": {
+  "lanes": {},
+  "hits": 0,
+  "window": null,
+  "remote": null,
+  "exclusions": null,
+  "evidence_thin": false,
+  "notes": [],
+  "calls": []
+ },
+ "warnings": [],
+ "request": {
+  "tool": "coverage",
+  "mode": "shared"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

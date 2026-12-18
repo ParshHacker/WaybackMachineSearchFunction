@@ -1,0 +1,10 @@
+{"schema": 1,
+ "notice": "Demo: every page, date and result here is invented (example.com, example.org and example.net). Nothing is fetched from any archive.",
+ "examples": [{"query": "rain barrels", "date_from": null, "date_to": "2004"},
+              {"query": "pinhole cameras", "date_from": "2009", "date_to": "2009"},
+              {"query": "sourdough starters", "date_from": "2003", "date_to": "2006"}],
+ "lanes": [
+  {"name": "local", "remote": false, "shared": {"status": "ready", "reason": ""}, "local": {"status": "ready", "reason": ""}},
+  {"name": "delicious", "remote": false, "shared": {"status": "not_enabled", "reason": "not served in shared mode (licence)"}, "local": {"status": "ready", "reason": ""}},
+  {"name": "arquivo", "remote": true, "shared": {"status": "ready", "reason": ""}, "local": {"status": "ready", "reason": ""}},
+  {"name": "hn", "remote": true, "shared": {"status": "not_enabled", "reason": "not served in shared mode (licence)"}, "local": {"status": "not_ingested", "reason": "no data ingested yet"}}]}

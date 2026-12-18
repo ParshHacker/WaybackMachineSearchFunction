@@ -1,0 +1,45 @@
+{
+ "ok": true,
+ "data": {
+  "answer_id": "abarrelsxbarrelsxbarrelsxab",
+  "hit_id": "hsipdpa6infzffzuh",
+  "trails": [
+   {
+    "kind": "outlink",
+    "url": "https://news.example.org/2003/water/barrels.html",
+    "hit_id": "hk7pztytbwngavnac",
+    "note": "linked from the page"
+   },
+   {
+    "kind": "same_voice",
+    "url": "https://www.example.com/garden/rain-barrel-2009.html",
+    "hit_id": "hhqqif4qmekev5kf4",
+    "note": "another page of the same voice"
+   },
+   {
+    "kind": "blogroll",
+    "url": "https://friends.example.net/",
+    "hit_id": null,
+    "note": "in its blogroll"
+   }
+  ]
+ },
+ "error": null,
+ "coverage": {
+  "lanes": {},
+  "hits": 0,
+  "window": null,
+  "remote": null,
+  "exclusions": null,
+  "evidence_thin": false,
+  "notes": [],
+  "calls": []
+ },
+ "warnings": [],
+ "request": {
+  "tool": "trails",
+  "mode": "shared"
+ },
+ "api": "v1",
+ "version": "0.1.0"
+}

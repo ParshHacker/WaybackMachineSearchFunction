@@ -1,0 +1,38 @@
+# One service, reachable only from this machine (127.0.0.1:8000), shared mode, worker off.
+# Copy .env.example to .env and set PASTSEARCH_TOKEN first: inside the container pastsearch binds
+# 0.0.0.0, which it treats as a public bind, so it refuses to start without a token.
+name: pastsearch
+services:
+  pastsearch:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: pastsearch:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      PASTSEARCH_MODE: shared
+      PASTSEARCH_BIND_HOST: 0.0.0.0
+      PASTSEARCH_BIND_PORT: "8000"
+      PASTSEARCH_ARCHIVE_ROOT: /data
+      PASTSEARCH_MODELS_ROOT: /data/models
+      PASTSEARCH_LEDGER_PATH: /ledger/ledger.db
+      PASTSEARCH_CONFIG: /config/config.yaml
+      PASTSEARCH_WORKER_ENABLED: "false"
+    volumes:
+      - pastsearch-data:/data
+      - pastsearch-ledger:/ledger
+      - ./config.example.yaml:/config/config.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  pastsearch-data:
+  pastsearch-ledger:

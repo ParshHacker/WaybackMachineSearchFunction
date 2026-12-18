@@ -1,0 +1,194 @@
+{
+ "search_past": {
+  "ok": true,
+  "data": {
+   "answer_id": "abarrelsxbarrelsxbarrelsxab",
+   "query": "<script>window.__ran = 1</script>",
+   "window": {
+    "from": "2005-01-01",
+    "to": "2005-12-31"
+   },
+   "hits": [
+    {
+     "url": "javascript:alert(1)",
+     "host": "\"><svg onload=alert(1)>",
+     "title": "<script>window.__ran = 1</script>",
+     "snippet": "<img src=x onerror=\"window.__ran = 1\"> \"><svg onload=alert(1)>",
+     "source": "local",
+     "capture_ts": null,
+     "dateline": null,
+     "date_basis": "unknown",
+     "replay_url": "javascript:alert(1)",
+     "digest": null,
+     "n_users": null,
+     "relevance": null,
+     "lanes": [
+      "local"
+     ],
+     "lane": "local",
+     "score": 1.0,
+     "evidence_date": null,
+     "evidence_basis": null,
+     "evidence_count": 0,
+     "label": "U",
+     "voice": "\"><svg onload=alert(1)>",
+     "hit_id": "hhostileaaaaaaaaa",
+     "extra": {}
+    },
+    {
+     "url": "<script>window.__ran = 1</script>",
+     "host": "<img src=x onerror=\"window.__ran = 1\">",
+     "title": "<img src=x onerror=\"window.__ran = 1\">",
+     "snippet": "<script>window.__ran = 1</script>",
+     "source": "local",
+     "capture_ts": null,
+     "dateline": null,
+     "date_basis": "unknown",
+     "replay_url": "javascript:alert(1)",
+     "digest": null,
+     "n_users": null,
+     "relevance": null,
+     "lanes": [
+      "local"
+     ],
+     "lane": "local",
+     "score": 0.5,
+     "evidence_date": null,
+     "evidence_basis": null,
+     "evidence_count": 0,
+     "label": "U",
+     "voice": "<script>window.__ran = 1</script>",
+     "hit_id": "hhostilebbbbbbbbb",
+     "extra": {}
+    }
+   ],
+   "voices": [
+    {
+     "voice": "\"><svg onload=alert(1)>",
+     "kind": "unknown",
+     "hits": 1,
+     "labels": {
+      "U": 1
+     }
+    },
+    {
+     "voice": "<script>window.__ran = 1</script>",
+     "kind": "unknown",
+     "hits": 1,
+     "labels": {
+      "U": 1
+     }
+    }
+   ],
+   "timeline": [
+    {
+     "start": "2005",
+     "total": 2,
+     "counts": {
+      "P1": 0,
+      "P2": 0,
+      "E": 0,
+      "P3": 0,
+      "B": 0,
+      "L": 0,
+      "U": 2
+     }
+    }
+   ],
+   "dead_pages": [
+    {
+     "url": "javascript:alert(1)",
+     "status": null,
+     "reason": "<img src=x onerror=\"window.__ran = 1\">"
+    }
+   ],
+   "archived_of_dead": []
+  },
+  "error": null,
+  "coverage": {
+   "lanes": {
+    "local": {
+     "status": "searched",
+     "reason": "\"><svg onload=alert(1)>",
+     "hits": 2,
+     "ms": 1,
+     "window": null,
+     "retry_after_s": null
+    }
+   },
+   "hits": 2,
+   "window": {
+    "from": "2005",
+    "to": "2005"
+   },
+   "remote": {
+    "used": 0,
+    "left_undone": 0,
+    "undone": []
+   },
+   "exclusions": {
+    "version": "<script>window.__ran = 1</script>",
+    "freshness": {}
+   },
+   "evidence_thin": true,
+   "notes": [
+    {
+     "kind": "terms",
+     "text": "<img src=x onerror=\"window.__ran = 1\">"
+    },
+    {
+     "kind": "evidence_thin",
+     "text": "<script>window.__ran = 1</script>"
+    }
+   ],
+   "calls": []
+  },
+  "warnings": [],
+  "request": {
+   "tool": "search_past",
+   "mode": "local"
+  },
+  "api": "v1",
+  "version": "0.1.0"
+ },
+ "fetch": {
+  "ok": true,
+  "data": {
+   "page": {
+    "url": "javascript:alert(1)",
+    "host": "\"><svg onload=alert(1)>",
+    "title": "<script>window.__ran = 1</script>",
+    "snippet": "<img src=x onerror=\"window.__ran = 1\"> \"><svg onload=alert(1)>",
+    "source": "local",
+    "capture_ts": null,
+    "dateline": null,
+    "date_basis": "unknown",
+    "replay_url": "javascript:alert(1)",
+    "digest": null,
+    "n_users": null,
+    "relevance": null,
+    "lanes": [
+     "local"
+    ]
+   },
+   "text": "<script>window.__ran = 1</script>\n<img src=x onerror=\"window.__ran = 1\">\n\"><svg onload=alert(1)>\njavascript:alert(1)",
+   "fetched_via": "local",
+   "truncated": true,
+   "label": "U",
+   "notes": [
+    "<img src=x onerror=\"window.__ran = 1\">",
+    "\"><svg onload=alert(1)>"
+   ],
+   "page_id": 9
+  },
+  "error": null,
+  "coverage": null,
+  "warnings": [],
+  "request": {
+   "tool": "fetch",
+   "mode": "local"
+  },
+  "api": "v1",
+  "version": "0.1.0"
+ }
+}
