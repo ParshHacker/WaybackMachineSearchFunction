@@ -1,0 +1,66 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "responseHeader": {
+    "status": 0,
+    "QTime": 7,
+    "params": {
+      "q": "steam nebulae year:1990-2000",
+      "fl": "bibcode,title,pubdate,doi",
+      "rows": "10",
+      "start": "0"
+    }
+  },
+  "response": {
+    "numFound": 7,
+    "start": 0,
+    "docs": [
+      {
+        "bibcode": "1995InvJ...12..345A",
+        "title": ["An invented survey of <i>steam</i> nebulae &amp; their glow"],
+        "pubdate": "1995-03-00",
+        "doi": ["10.0000/invented.0001"],
+        "author": ["Invented Person", "Invented Person"]
+      },
+      {
+        "bibcode": "1975InvJ....1....1D",
+        "title": ["An invented catalogue of steam clouds"],
+        "pubdate": "1975-05-00",
+        "doi": ["10.0000/invented.0004"],
+        "author": ["Invented Person"]
+      },
+      {
+        "bibcode": "1998InvJ...20..001B",
+        "title": ["An invented note on comet tails"],
+        "pubdate": "1998-00-00",
+        "doi": ["not a doi"],
+        "author": ["Invented Person"]
+      },
+      {
+        "bibcode": 19960000,
+        "title": "An invented record with the wrong types",
+        "pubdate": 1996,
+        "doi": "10.0000/invented.0007",
+        "author": "Invented Person"
+      },
+      {
+        "bibcode": "1992InvJ....3...33E",
+        "title": ["An invented abstract with no readable date"],
+        "pubdate": "date unknown",
+        "author": ["Invented Person"]
+      },
+      {
+        "bibcode": "1995InvJ...12..345A",
+        "title": ["An invented survey repeated under the same bibcode"],
+        "pubdate": "1995-03-00",
+        "author": ["Invented Person"]
+      },
+      {
+        "bibcode": "2000A&A...7....9C",
+        "title": ["An invented letter on radio stars"],
+        "pubdate": "2000-01-00",
+        "doi": ["10.1234/inv.2000.9"],
+        "author": ["Invented Person"]
+      }
+    ]
+  }
+}

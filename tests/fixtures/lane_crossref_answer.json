@@ -1,0 +1,67 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "status": "ok",
+  "message-type": "work-list",
+  "message": {
+    "total-results": 9,
+    "items-per-page": 20,
+    "items": [
+      {
+        "DOI": "10.5555/invented.0001",
+        "title": ["An invented pamphlet on steam carriages"],
+        "published": {"date-parts": [[1996, 3, 14]]},
+        "issued": {"date-parts": [[1995]]},
+        "type": "journal-article",
+        "author": [{"given": "Invented Person", "family": "Invented Person", "name": "Invented Person"}],
+        "editor": [{"given": "Invented Person", "family": "Invented Person"}],
+        "abstract": "<jats:p>An invented abstract that a lane must never copy.</jats:p>"
+      },
+      {
+        "DOI": "10.5555/invented.0002",
+        "title": ["<i>Steam</i> carriages &amp; their   roads", "A second title that is not used"],
+        "issued": {"date-parts": [[1995, 7]]},
+        "type": "book-chapter",
+        "author": [{"name": "Invented Person"}]
+      },
+      {
+        "DOI": "10.5555/invented.0003",
+        "title": ["An invented survey of road locomotives"],
+        "published": {"date-parts": [[1997]]},
+        "type": "report"
+      },
+      {
+        "DOI": "10.5555/invented.0004",
+        "title": ["An invented note on canal tolls"],
+        "published": {"date-parts": [[1972, 5, 1]]},
+        "type": "journal-article"
+      },
+      {
+        "DOI": "10.5555/invented.0005",
+        "title": ["An invented letter with no date"],
+        "published": {"date-parts": [[null]]},
+        "issued": {"date-parts": [[null]]},
+        "type": "other"
+      },
+      {
+        "DOI": "10.5555/invented.0001",
+        "title": ["A repeat of the first invented pamphlet"],
+        "published": {"date-parts": [[1996]]},
+        "type": "journal-article"
+      },
+      {
+        "DOI": 55550006,
+        "title": "not a list",
+        "published": "1996-01-01",
+        "type": ["not", "text"],
+        "author": "Invented Person"
+      },
+      "an item that is not an object",
+      {
+        "DOI": "11.5555/invented.0007",
+        "title": ["An invented record whose identifier is not a DOI"],
+        "published": {"date-parts": [[1996, 1, 1]]},
+        "type": "journal-article"
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "status": "ok",
+  "message-type": "work-list",
+  "message": {
+    "total-results": 0,
+    "items-per-page": 20,
+    "items": []
+  }
+}

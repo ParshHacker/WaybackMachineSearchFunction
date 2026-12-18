@@ -1,0 +1,8 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "batchcomplete": true,
+  "query": {
+    "searchinfo": {"totalhits": 0},
+    "search": []
+  }
+}

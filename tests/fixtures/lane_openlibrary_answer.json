@@ -1,0 +1,63 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "numFound": 7,
+  "start": 0,
+  "docs": [
+    {
+      "key": "/works/OL0000001W",
+      "title": "An invented pamphlet on steam carriages",
+      "first_publish_year": 1903,
+      "edition_count": 4,
+      "ia": ["inventedsteampamphlet00inve", "inventedsteampamphlet01inve"],
+      "public_scan_b": true,
+      "author_name": ["Invented Person"],
+      "author_key": ["OL0000001A"]
+    },
+    {
+      "key": "/works/OL0000002W",
+      "title": "An invented <i>treatise</i> on road locomotives &amp; tolls",
+      "first_publish_year": 1910,
+      "edition_count": 1,
+      "ia": ["-not a valid identifier"],
+      "public_scan_b": false,
+      "author_name": ["Invented Person"]
+    },
+    {
+      "key": "/works/OL0000003W",
+      "title": "An invented   guide to steam omnibus routes",
+      "first_publish_year": 1900,
+      "edition_count": -1,
+      "public_scan_b": "yes",
+      "author_name": ["Invented Person"]
+    },
+    {
+      "key": "/works/OL0000004W",
+      "title": "An invented history of the motor bus",
+      "first_publish_year": 1955,
+      "edition_count": 2,
+      "author_name": ["Invented Person"]
+    },
+    {
+      "key": "/works/OL0000005W",
+      "title": "An invented undated broadside on carriage tolls",
+      "edition_count": 1,
+      "author_name": ["Invented Person"]
+    },
+    {
+      "key": "/works/OL0000001W",
+      "title": "An invented pamphlet on steam carriages (second listing)",
+      "first_publish_year": 1904,
+      "edition_count": 1,
+      "author_name": ["Invented Person"]
+    },
+    {
+      "key": 1000006,
+      "title": ["An invented title in a list"],
+      "first_publish_year": "nineteen hundred",
+      "edition_count": "many",
+      "ia": "inventedwrongtype00inve",
+      "public_scan_b": 1,
+      "author_name": "Invented Person"
+    }
+  ]
+}

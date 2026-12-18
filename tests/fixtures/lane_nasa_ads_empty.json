@@ -1,0 +1,18 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "responseHeader": {
+    "status": 0,
+    "QTime": 2,
+    "params": {
+      "q": "an invented phrase that matches nothing year:1990-2000",
+      "fl": "bibcode,title,pubdate,doi",
+      "rows": "10",
+      "start": "0"
+    }
+  },
+  "response": {
+    "numFound": 0,
+    "start": 0,
+    "docs": []
+  }
+}

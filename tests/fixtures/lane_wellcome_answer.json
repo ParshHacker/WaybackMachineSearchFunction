@@ -1,0 +1,86 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "type": "ResultList",
+  "pageSize": 10,
+  "totalPages": 1,
+  "totalResults": 8,
+  "results": [
+    {
+      "id": "aaaa1111",
+      "type": "Work",
+      "title": "An invented pamphlet on <i>cholera</i> &amp; town drains",
+      "contributors": [{"agent": {"label": "Invented Person", "type": "Person"}, "roles": []}],
+      "production": [
+        {"label": "Invented Town : Invented Press, 1850", "places": [], "agents": [{"label": "Invented Person"}],
+         "dates": [{"label": "1850", "type": "Period"}], "type": "ProductionEvent"}
+      ]
+    },
+    {
+      "id": "bbbb2222",
+      "type": "Work",
+      "title": "  An invented   lecture on the ventilation of hospital wards ",
+      "contributors": [{"agent": {"label": "Invented Person", "type": "Person"}, "roles": []}],
+      "production": [
+        {"label": "Invented Town", "places": [], "agents": [],
+         "dates": [{"label": "undated", "type": "Period"}], "type": "ProductionEvent"},
+        {"label": "Invented Town, 1866", "places": [], "agents": [],
+         "dates": [{"label": "1866-03-12", "type": "Period"}, {"label": "1870", "type": "Period"}],
+         "type": "ProductionEvent"}
+      ]
+    },
+    {
+      "id": "cccc3333",
+      "type": "Work",
+      "title": "An invented report on smallpox vaccination",
+      "contributors": [],
+      "production": [
+        {"label": "Invented City", "places": [], "agents": [],
+         "dates": [{"label": "1899-1902", "type": "Period"}], "type": "ProductionEvent"}
+      ]
+    },
+    {
+      "id": "dddd4444",
+      "type": "Work",
+      "title": "An invented handbook of field surgery",
+      "contributors": [{"agent": {"label": "Invented Person", "type": "Person"}, "roles": []}],
+      "production": [
+        {"label": "Invented City", "places": [], "agents": [],
+         "dates": [{"label": "[ca. 1923]", "type": "Period"}], "type": "ProductionEvent"}
+      ]
+    },
+    {
+      "id": "eeee5555",
+      "type": "Work",
+      "title": "An invented herbal remedy broadside",
+      "contributors": [],
+      "production": []
+    },
+    {
+      "id": "aaaa1111",
+      "type": "Work",
+      "title": "A repeated invented pamphlet",
+      "contributors": [],
+      "production": [
+        {"label": "Invented Town", "places": [], "agents": [],
+         "dates": [{"label": "1851", "type": "Period"}], "type": "ProductionEvent"}
+      ]
+    },
+    {
+      "id": 123456,
+      "type": "Work",
+      "title": ["An invented title of the wrong type"],
+      "contributors": "Invented Person",
+      "production": "1860"
+    },
+    {
+      "id": "not/a/valid/id",
+      "type": "Work",
+      "title": "An invented work with an unusable identifier",
+      "contributors": [],
+      "production": [
+        {"label": "Invented Town", "places": [], "agents": [],
+         "dates": [{"label": "1870", "type": "Period"}], "type": "ProductionEvent"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "pagination": {"current": 1, "of": 1, "perpage": 20, "total": 8},
+  "results": [
+    {
+      "url": "https://www.loc.gov/resource/sn00000001/1910-03-01/ed-1/?sp=4&st=text",
+      "title": "The Invented Valley Courier.  <i>(Invented Town, Invented State)</i> 1910-03-01",
+      "date": "1910-03-01",
+      "contributor": ["Invented Person"],
+      "contributor_names": ["Invented Person"],
+      "full_text": "LOCAL NOTES . The council met on Tuesday evening and heard the report of the road committee on the new bridge over the creek , which was adopted after some talk . The miller was present . The steam carriage owned by the livery made its first trip to the county seat and back in under two hours , to the wonder of all who saw it pass the square . Prices for wheat held firm through the week ."
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000002/1911-07-04/ed-1/?sp=1&st=text",
+      "title": "The Invented Morning Herald 1911-07-04",
+      "date": "1911-07",
+      "contributor": ["Invented Person"],
+      "full_text": "Carriage makers report a busy season ."
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000003/1912-01-15/ed-1/?sp=2&st=text",
+      "title": "The Invented Evening Star",
+      "date": "1912",
+      "contributor": ["Invented Person"]
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000004/1925-01-01/ed-1/?sp=1&st=text",
+      "title": "The Invented Weekly Gazette 1925-01-01",
+      "date": "1925-01-01",
+      "contributor": ["Invented Person"],
+      "full_text": "Steam carriage museum opens ."
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000005/ed-1/?sp=1&st=text",
+      "title": "The Invented Undated Sheet",
+      "date": "no date on record",
+      "contributor": ["Invented Person"],
+      "full_text": "A steam carriage was seen ."
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000001/1910-03-01/ed-1/?sp=4&st=text",
+      "title": "The Invented Valley Courier, a second record of the same page",
+      "date": "1910-03-01",
+      "contributor": ["Invented Person"],
+      "full_text": "steam carriage"
+    },
+    {
+      "url": 1910,
+      "title": ["The Invented Wrong Types Daily"],
+      "date": ["1911-01-01"],
+      "contributor": "Invented Person",
+      "full_text": 42
+    },
+    {
+      "url": "https://www.loc.gov/resource/sn00000008/1911-02-02/ed-1/?sp=3&st=text",
+      "title": "The Invented Plains Banner 1911-02-02",
+      "date": "1911-02-02",
+      "contributor": ["Invented Person"],
+      "full_text": ["steam carriage text held in a list, not text"]
+    }
+  ]
+}

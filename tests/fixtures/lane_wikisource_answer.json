@@ -1,0 +1,51 @@
+{
+  "_fixture_note": "shape from documentation, not from a live response",
+  "batchcomplete": true,
+  "continue": {"sroffset": 7, "continue": "-||"},
+  "query": {
+    "searchinfo": {"totalhits": 7},
+    "search": [
+      {
+        "ns": 0,
+        "title": "An Invented Pamphlet on Steam Carriages",
+        "pageid": 9000001,
+        "snippet": "a short account of the <span class=\"searchmatch\">steam</span> carriages that ran on the invented turnpike road between two invented market towns, with remarks on their fares, their speed, their boilers and the &quot;terror&quot; they gave to horses along the way"
+      },
+      {
+        "ns": 0,
+        "title": "Invented Letters on the Canal Trade/Letter 3",
+        "pageid": 9000002,
+        "snippet": "the <span class=\"searchmatch\">steam</span> packet arrived late"
+      },
+      {
+        "ns": 0,
+        "title": "The Invented Almanac (1850)",
+        "pageid": 9000003,
+        "snippet": ""
+      },
+      {
+        "ns": 0,
+        "title": "A Treatise on Invented Engines",
+        "pageid": 9000004,
+        "snippet": "engines driven by <span class=\"searchmatch\">steam</span> &amp; by water"
+      },
+      {
+        "ns": 0,
+        "title": "Invented Speech to the Society of Engineers",
+        "pageid": 9000005
+      },
+      {
+        "ns": 0,
+        "title": "An_Invented_Pamphlet_on_Steam_Carriages",
+        "pageid": 9000001,
+        "snippet": "a second copy of the first result"
+      },
+      {
+        "ns": 0,
+        "title": 9000006,
+        "pageid": "9000006",
+        "snippet": ["not", "text"]
+      }
+    ]
+  }
+}
